@@ -71,7 +71,7 @@ function grabImagesFromTypeScript(fileText: string) {
     });
 }
 
-function getDefaultAssetDisplayName(type: pxt.AssetType): string {
+export function getDefaultAssetDisplayName(type: pxt.AssetType): string {
     switch (type) {
         case AssetType.Image:
             return lf("myImage");

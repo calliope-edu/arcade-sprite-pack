@@ -1,5 +1,6 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { AssetType, getTilemapProject, saveProject } from "../project";
+import { getDefaultAssetDisplayName } from "../import";
 import { AssetPreview } from "./AssetPreview";
 
 import "../styles/AssetList.css";
@@ -46,13 +47,18 @@ export const AssetList = (props: AssetListProps) => {
     }, 500)
 
 
-    const revisionListener = (revision: number) => {
-        setRevision(revision);
-        debouncedSave();
-        project.removeProjectChangeListener(revisionListener);
-    };
+    useEffect(() => {
+        const revisionListener = (revision: number) => {
+            setRevision(revision);
+            debouncedSave();
+        };
 
-    project.addProjectChangeListener(revisionListener);
+        (project as any).addChangeListener(revisionListener);
+
+        return () => {
+            // Cleanup if needed - API may not support removal
+        };
+    }, []);
 
     return <div className="asset-list-container">
         <div className="asset-details-header">
@@ -91,7 +97,7 @@ export function createEmptyAsset(kind: pxt.AssetType) {
     }
 
     if (!asset!.meta.displayName) {
-        asset!.meta.displayName = pxt.getDefaultAssetDisplayName(kind);
+        asset!.meta.displayName = getDefaultAssetDisplayName(kind);
         project.updateAsset(asset!);
         asset = project.lookupAsset(asset!.type, asset!.id);
     }

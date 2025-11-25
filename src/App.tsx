@@ -3,6 +3,7 @@ import { Alert, AlertProps } from './components/Alert';
 import { AssetSidebar } from './components/AssetSidebar';
 import { TopBar } from './components/TopBar';
 import { AssetType, getTilemapProject } from './project';
+import { getDefaultAssetDisplayName } from './import';
 import './styles/App.css';
 import { generatePreviewURI } from './util';
 
@@ -204,7 +205,7 @@ class App extends React.Component<{}, AppState> {
         }
 
         if (!asset!.meta.displayName) {
-            asset!.meta.displayName = pxt.getDefaultAssetDisplayName(tab);
+            asset!.meta.displayName = getDefaultAssetDisplayName(tab);
             asset = project.updateAsset(asset!);
         }
 
