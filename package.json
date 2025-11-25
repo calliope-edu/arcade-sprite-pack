@@ -1,6 +1,6 @@
 {
   "name": "arcade-sprite-pack",
-  "homepage": ".",
+  "homepage": "https://calliope-edu.github.io/arcade-sprite-pack/",
   "version": "0.1.0",
   "dependencies": {
     "@testing-library/jest-dom": "^4.2.4",
