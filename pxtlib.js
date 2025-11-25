@@ -163,575 +163,6 @@ var pxt;
         AudioContextManager.tone = tone;
     })(AudioContextManager = pxt.AudioContextManager || (pxt.AudioContextManager = {}));
 })(pxt || (pxt = {}));
-var pxt;
-(function (pxt) {
-    var auth;
-    (function (auth) {
-        const EMPTY_USERNAME = "??";
-        const AUTH_CONTAINER = "auth"; // local storage "namespace".
-        const CSRF_TOKEN_KEY = "csrf-token"; // stored in local storage.
-        const AUTH_LOGIN_STATE_KEY = "login-state"; // stored in local storage.
-        const AUTH_USER_STATE_KEY = "user-state"; // stored in local storage.
-        const X_PXT_TARGET = "x-pxt-target"; // header passed in auth rest calls.
-        const DEV_BACKEND_DEFAULT = "";
-        const DEV_BACKEND_PROD = "https://www.makecode.com";
-        const DEV_BACKEND_STAGING = "https://staging.pxt.io";
-        // Localhost endpoints. Ensure matching port number in pxt-backend/node/.vscode/launch.json
-        const DEV_BACKEND_LOCALHOST_5500 = "http://localhost:5500"; // if running in Docker container
-        const DEV_BACKEND_LOCALHOST_8080 = "http://localhost:8080"; // if not running in Docker
-        const DEV_BACKEND = DEV_BACKEND_STAGING;
-        let authDisabled = false;
-        auth.DEFAULT_USER_PREFERENCES = () => ({
-            highContrast: false,
-            language: pxt.appTarget.appTheme.defaultLocale,
-            reader: "",
-            skillmap: { mapProgress: {}, completedTags: {} },
-            email: false
-        });
-        let _client;
-        function client() { return _client; }
-        auth.client = client;
-        const PREFERENCES_DEBOUNCE_MS = 1 * 1000;
-        const PREFERENCES_DEBOUNCE_MAX_MS = 10 * 1000;
-        let debouncePreferencesChangedTimeout = 0;
-        let debouncePreferencesChangedStarted = 0;
-        class AuthClient {
-            constructor() {
-                this.initialUserPreferences_ = undefined;
-                this.initialAuthCheck_ = undefined;
-                this.patchQueue = [];
-                pxt.Util.assert(!_client);
-                // Set global instance.
-                _client = this;
-            }
-            async initAsync() {
-                // Load state from local storage
-                try {
-                    this.state$ = await pxt.storage.shared.getAsync(AUTH_CONTAINER, AUTH_USER_STATE_KEY);
-                }
-                catch (_a) { }
-                if (!this.state$) {
-                    this.state$ = {};
-                }
-                this.setUserProfileAsync(this.state$.profile);
-                this.setUserPreferencesAsync(this.state$.preferences);
-            }
-            /**
-             * Starts the process of authenticating the user against the given identity
-             * provider. Upon success the backend will write an http-only session cookie
-             * to the response, containing the authorization token. This cookie is not
-             * accessible in code, but will be included in all subsequent http requests.
-             * @param idp The id of the identity provider.
-             * @param persistent Whether or not to remember this login across sessions.
-             * @param callbackState The URL hash and params to return to after the auth
-             *  flow completes.
-             */
-            async loginAsync(idp, persistent, callbackState = undefined) {
-                var _a;
-                if (!hasIdentity() || !idpEnabled(idp)) {
-                    return;
-                }
-                callbackState = callbackState !== null && callbackState !== void 0 ? callbackState : NilCallbackState;
-                const state = this.getState();
-                // See if we have a valid access token already.
-                if (!state.profile) {
-                    await this.authCheckAsync();
-                }
-                const currIdp = (_a = state.profile) === null || _a === void 0 ? void 0 : _a.idp;
-                // Check if we're already signed into this identity provider.
-                if (currIdp === idp) {
-                    pxt.debug(`loginAsync: Already signed into ${idp}.`);
-                    return;
-                }
-                this.clearState();
-                // Store some continuation state in local storage so we can return to what
-                // the user was doing before signing in.
-                const genId = () => (Math.PI * Math.random()).toString(36).slice(2);
-                const loginState = {
-                    key: genId(),
-                    callbackState,
-                    callbackPathname: window.location.pathname,
-                    idp,
-                };
-                await pxt.storage.shared.setAsync(AUTH_CONTAINER, AUTH_LOGIN_STATE_KEY, loginState);
-                // Redirect to the login endpoint.
-                const loginUrl = pxt.Util.stringifyQueryString('/api/auth/login', {
-                    response_type: "token",
-                    provider: idp,
-                    persistent,
-                    redirect_uri: `${window.location.origin}${window.location.pathname}?authcallback=1&state=${loginState.key}`
-                });
-                const apiResult = await this.apiAsync(loginUrl);
-                if (apiResult.success) {
-                    pxt.tickEvent('auth.login.start', { 'provider': idp });
-                    window.location.href = apiResult.resp.loginUrl;
-                }
-                else {
-                    await this.onSignInFailed();
-                }
-            }
-            /**
-             * Sign out the user and clear the auth token cookie.
-             */
-            async logoutAsync(continuationHash) {
-                if (!hasIdentity()) {
-                    return;
-                }
-                pxt.tickEvent('auth.logout');
-                // backend will clear the cookie token and pass back the provider logout endpoint.
-                await this.apiAsync('/api/auth/logout');
-                // Clear csrf token so we can no longer make authenticated requests.
-                await pxt.storage.shared.delAsync(AUTH_CONTAINER, CSRF_TOKEN_KEY);
-                // Update state and UI to reflect logged out state.
-                this.clearState();
-                const hash = continuationHash ? continuationHash.startsWith('#') ? continuationHash : `#${continuationHash}` : "";
-                // Redirect to home screen, or skillmap home screen
-                if (pxt.BrowserUtils.hasWindow()) {
-                    window.location.href = `${window.location.origin}${window.location.pathname}${hash}`;
-                    location.reload();
-                }
-            }
-            async deleteProfileAsync() {
-                var _a;
-                // only if we're logged in
-                if (!await this.loggedInAsync()) {
-                    return;
-                }
-                const userId = (_a = this.getState().profile) === null || _a === void 0 ? void 0 : _a.id;
-                const res = await this.apiAsync('/api/user', null, 'DELETE');
-                if (res.err) {
-                    await this.onApiError((res.err));
-                }
-                else {
-                    try {
-                        // Clear csrf token so we can no longer make authenticated requests.
-                        await pxt.storage.shared.delAsync(AUTH_CONTAINER, CSRF_TOKEN_KEY);
-                        try {
-                            await this.onProfileDeleted(userId);
-                        }
-                        catch (_b) {
-                            pxt.tickEvent('auth.profile.cloudToLocalFailed');
-                        }
-                        // Update state and UI to reflect logged out state.
-                        this.clearState();
-                    }
-                    finally {
-                        pxt.tickEvent('auth.profile.deleted');
-                    }
-                }
-            }
-            async initialUserPreferencesAsync() {
-                // only if we're logged in
-                if (!await this.loggedInAsync()) {
-                    return undefined;
-                }
-                if (!this.initialUserPreferences_) {
-                    this.initialUserPreferences_ = this.fetchUserPreferencesAsync();
-                }
-                return this.initialUserPreferences_;
-            }
-            async userProfileAsync() {
-                if (!await this.loggedInAsync()) {
-                    return undefined;
-                }
-                const state = this.getState();
-                return Object.assign({}, state.profile);
-            }
-            async userPreferencesAsync() {
-                //if (!await this.loggedInAsync()) { return undefined; } // allow even when not signed in.
-                const state = this.getState();
-                return Object.assign({}, state.preferences);
-            }
-            /**
-             * Checks to see if we're already logged in by trying to fetch user info from
-             * the backend. If we have a valid auth token cookie, it will succeed.
-             */
-            async authCheckAsync() {
-                var _a;
-                if (!hasIdentity()) {
-                    return undefined;
-                }
-                // Fail fast if we don't have csrf token.
-                if (!(await pxt.storage.shared.getAsync(AUTH_CONTAINER, CSRF_TOKEN_KEY))) {
-                    return undefined;
-                }
-                const state = this.getState();
-                if ((_a = state.profile) === null || _a === void 0 ? void 0 : _a.id) {
-                    if (!this.initialAuthCheck_) {
-                        this.initialAuthCheck_ = Promise.resolve(state.profile);
-                    }
-                }
-                else if (!this.initialAuthCheck_) {
-                    // Optimistically try to fetch user profile. It will succeed if we have a valid
-                    // session cookie. Upon success, virtual api state will be updated, and the UI
-                    // will update accordingly.
-                    this.initialAuthCheck_ = this.fetchUserAsync();
-                }
-                return this.initialAuthCheck_;
-            }
-            async loggedInAsync() {
-                await this.authCheckAsync();
-                return this.hasUserId();
-            }
-            async updateUserProfileAsync(opts) {
-                if (!await this.loggedInAsync()) {
-                    return false;
-                }
-                const state = this.getState();
-                const result = await this.apiAsync('/api/user/profile', {
-                    id: state.profile.id,
-                    username: opts.username,
-                    avatarUrl: opts.avatarUrl
-                });
-                if (result.success) {
-                    // Set user profile from returned value
-                    await this.setUserProfileAsync(result.resp);
-                }
-                return result.success;
-            }
-            async patchUserPreferencesAsync(patchOps, opts = {}) {
-                const defaultSuccessAsync = async () => ({ success: true, res: await this.userPreferencesAsync() });
-                patchOps = Array.isArray(patchOps) ? patchOps : [patchOps];
-                patchOps = patchOps.filter(op => !!op);
-                if (!patchOps.length) {
-                    return await defaultSuccessAsync();
-                }
-                const patchDiff = (pSrc, ops, filter) => {
-                    // Apply patches to pDst and return the diff as a set of new patch ops.
-                    const pDst = pxt.U.deepCopy(pSrc);
-                    ts.pxtc.jsonPatch.patchInPlace(pDst, ops);
-                    let diff = ts.pxtc.jsonPatch.diff(pSrc, pDst);
-                    // Run caller-provided filter
-                    if (diff.length && filter) {
-                        diff = diff.filter(filter);
-                    }
-                    return diff;
-                };
-                // Process incoming patch operations to produce a more fine-grained set of diffs. Incoming patches may be overly destructive
-                // Apply the patch in isolation and get the diff from original
-                const curPref = await this.userPreferencesAsync();
-                const diff = patchDiff(curPref, patchOps, opts.filter);
-                if (!diff.length) {
-                    return await defaultSuccessAsync();
-                }
-                // Apply the new diff to the current state
-                ts.pxtc.jsonPatch.patchInPlace(curPref, diff);
-                await this.setUserPreferencesAsync(curPref);
-                // If the user is not logged in, non-persistent local state is all we'll use (no sync to cloud)
-                if (!await this.loggedInAsync()) {
-                    return await defaultSuccessAsync();
-                }
-                // If the user is logged in, sync to cloud, but debounce the api call as this can be called frequently from skillmaps
-                // Queue the patch for sync with backend
-                this.patchQueue.push({ ops: patchOps, filter: opts.filter });
-                clearTimeout(debouncePreferencesChangedTimeout);
-                const syncPrefs = async () => {
-                    debouncePreferencesChangedStarted = 0;
-                    if (!this.patchQueue.length) {
-                        return await defaultSuccessAsync();
-                    }
-                    // Fetch latest prefs from remote
-                    const getResult = await this.apiAsync('/api/user/preferences');
-                    if (!getResult.success) {
-                        pxt.reportError("identity", "failed to fetch preferences for patch", getResult);
-                        return { success: false, res: undefined };
-                    }
-                    // Apply queued patches to the remote state in isolation and develop a final diff to send to the backend
-                    const remotePrefs = pxt.U.deepCopy(getResult.resp) || auth.DEFAULT_USER_PREFERENCES();
-                    const patchQueue = this.patchQueue;
-                    this.patchQueue = []; // Reset the queue
-                    patchQueue.forEach(patch => {
-                        const diff = patchDiff(remotePrefs, patch.ops, patch.filter);
-                        ts.pxtc.jsonPatch.patchInPlace(remotePrefs, diff);
-                    });
-                    // Diff the original and patched remote states to get a final set of patch operations
-                    const finalOps = pxtc.jsonPatch.diff(getResult.resp, remotePrefs);
-                    const patchResult = await this.apiAsync('/api/user/preferences', finalOps, 'PATCH');
-                    if (patchResult.success) {
-                        // Set user profile from returned value so we stay in sync
-                        this.setUserPreferencesAsync(patchResult.resp);
-                    }
-                    else {
-                        pxt.reportError("identity", "failed to patch preferences", patchResult);
-                    }
-                    return { success: patchResult.success, res: patchResult.resp };
-                };
-                if (opts.immediate) {
-                    return await syncPrefs();
-                }
-                else {
-                    if (!debouncePreferencesChangedStarted) {
-                        debouncePreferencesChangedStarted = pxt.U.now();
-                    }
-                    if (PREFERENCES_DEBOUNCE_MAX_MS < pxt.U.now() - debouncePreferencesChangedStarted) {
-                        return await syncPrefs();
-                    }
-                    else {
-                        debouncePreferencesChangedTimeout = setTimeout(syncPrefs, PREFERENCES_DEBOUNCE_MS);
-                        return { success: false, res: undefined }; // This needs to be implemented correctly to return a promise with the debouncer
-                    }
-                }
-            }
-            /*protected*/ hasUserId() {
-                var _a;
-                if (!hasIdentity()) {
-                    return false;
-                }
-                const state = this.getState();
-                return !!((_a = state.profile) === null || _a === void 0 ? void 0 : _a.id);
-            }
-            async fetchUserAsync() {
-                var _a;
-                if (!hasIdentity()) {
-                    return undefined;
-                }
-                const state = this.getState();
-                // We already have a user, no need to get it again.
-                if ((_a = state.profile) === null || _a === void 0 ? void 0 : _a.id) {
-                    return state.profile;
-                }
-                const result = await this.apiAsync('/api/user/profile');
-                if (result.success) {
-                    const profile = result.resp;
-                    await this.setUserProfileAsync(profile);
-                    return profile;
-                }
-                return undefined;
-            }
-            async setUserProfileAsync(profile) {
-                const wasLoggedIn = this.hasUserId();
-                this.transformUserProfile(profile);
-                const isLoggedIn = this.hasUserId();
-                this.onUserProfileChanged();
-                //pxt.data.invalidate(USER_PROFILE);
-                if (isLoggedIn && !wasLoggedIn) {
-                    await this.onSignedIn();
-                    //pxt.data.invalidate(LOGGED_IN);
-                }
-                else if (!isLoggedIn && wasLoggedIn) {
-                    await this.onSignedOut();
-                    //pxt.data.invalidate(LOGGED_IN);
-                }
-            }
-            async setUserPreferencesAsync(newPref) {
-                var _a;
-                const oldPref = (_a = this.getState().preferences) !== null && _a !== void 0 ? _a : auth.DEFAULT_USER_PREFERENCES();
-                const diff = ts.pxtc.jsonPatch.diff(oldPref, newPref);
-                // update
-                this.transformUserPreferences(Object.assign(Object.assign({}, oldPref), newPref));
-                await this.onUserPreferencesChanged(diff);
-            }
-            async fetchUserPreferencesAsync() {
-                // Wait for the initial auth
-                if (!await this.loggedInAsync()) {
-                    return undefined;
-                }
-                const state = this.getState();
-                const result = await this.apiAsync('/api/user/preferences');
-                if (result.success) {
-                    // Set user profile from returned value
-                    if (result.resp) {
-                        // Note the cloud should send partial information back if it is missing
-                        // a field. So e.g. if the language has never been set in the cloud, it won't
-                        // overwrite the local state.
-                        this.setUserPreferencesAsync(result.resp);
-                        // update our one-time promise for the initial load
-                        return state.preferences;
-                    }
-                }
-                return undefined;
-            }
-            /**
-             * Updates user profile state and writes it to local storage.
-             * Direct access to state$ allowed.
-             */
-            transformUserProfile(profile) {
-                this.state$ = Object.assign(Object.assign({}, this.state$), { profile: Object.assign({}, profile) });
-                this.saveState();
-            }
-            /**
-             * Updates user preference state and writes it to local storage.
-             * Direct access to state$ allowed.
-             */
-            transformUserPreferences(preferences) {
-                this.state$ = Object.assign(Object.assign({}, this.state$), { preferences: Object.assign({}, preferences) });
-                this.saveState();
-            }
-            /**
-             * Read-only access to current state.
-             * Direct access to state$ allowed.
-             */
-            /*private*/ getState() {
-                return this.state$;
-            }
-            ;
-            /**
-             * Write auth state to local storage.
-             * Direct access to state$ allowed.
-             */
-            saveState() {
-                pxt.storage.shared.setAsync(AUTH_CONTAINER, AUTH_USER_STATE_KEY, this.state$).then(() => { });
-            }
-            /**
-             * Clear all auth state.
-             * Direct access to state$ allowed.
-             */
-            clearState() {
-                this.state$ = {};
-                pxt.storage.shared.delAsync(AUTH_CONTAINER, AUTH_USER_STATE_KEY)
-                    .then(() => this.onStateCleared());
-            }
-            /*protected*/ async apiAsync(url, data, method) {
-                var _a;
-                const headers = {};
-                const csrfToken = await pxt.storage.shared.getAsync(AUTH_CONTAINER, CSRF_TOKEN_KEY);
-                if (csrfToken) {
-                    headers["authorization"] = `mkcd ${csrfToken}`;
-                }
-                headers[X_PXT_TARGET] = (_a = pxt.appTarget) === null || _a === void 0 ? void 0 : _a.id;
-                url = pxt.BrowserUtils.isLocalHostDev() ? `${DEV_BACKEND}${url}` : url;
-                return pxt.Util.requestAsync({
-                    url,
-                    headers,
-                    data,
-                    method: method ? method : data ? "POST" : "GET",
-                    withCredentials: true, // Include cookies and authorization header in request, subject to CORS policy.
-                }).then(r => {
-                    return {
-                        statusCode: r.statusCode,
-                        resp: r.json,
-                        success: Math.floor(r.statusCode / 100) === 2,
-                        err: null
-                    };
-                }).catch(async (e) => {
-                    if (!/logout/.test(url) && e.statusCode == 401) {
-                        // 401/Unauthorized. logout now.
-                        await this.logoutAsync();
-                    }
-                    return {
-                        statusCode: e.statusCode,
-                        err: e,
-                        resp: null,
-                        success: false
-                    };
-                });
-            }
-        }
-        auth.AuthClient = AuthClient;
-        const NilCallbackState = {
-            hash: '',
-            params: {}
-        };
-        async function loginCallbackAsync(qs) {
-            let loginState;
-            let callbackState = Object.assign({}, NilCallbackState);
-            do {
-                // Read and remove auth state from local storage
-                loginState = await pxt.storage.shared.getAsync(AUTH_CONTAINER, AUTH_LOGIN_STATE_KEY);
-                if (!loginState) {
-                    pxt.debug("Auth state not found in storge.");
-                    return;
-                }
-                await pxt.storage.shared.delAsync(AUTH_CONTAINER, AUTH_LOGIN_STATE_KEY);
-                const stateKey = qs['state'];
-                if (!stateKey || loginState.key !== stateKey) {
-                    pxt.debug("Failed to get auth state for key");
-                    return;
-                }
-                callbackState = Object.assign(Object.assign({}, NilCallbackState), loginState.callbackState);
-                const error = qs['error'];
-                if (error) {
-                    // Possible values for 'error':
-                    //  'invalid_request' -- Something is wrong with the request itself.
-                    //  'access_denied'   -- The identity provider denied the request, or user canceled it.
-                    const error_description = qs['error_description'];
-                    pxt.tickEvent('auth.login.error', { 'error': error, 'provider': loginState.idp });
-                    pxt.log(`Auth failed: ${error}:${error_description}`);
-                    // TODO: Is it correct to clear continuation hash?
-                    callbackState = Object.assign({}, NilCallbackState);
-                    // TODO: Show a message to the user (via rewritten continuation path)?
-                    break;
-                }
-                const authToken = qs['token'];
-                if (!authToken) {
-                    pxt.debug("Missing authToken in auth callback.");
-                    break;
-                }
-                // Store csrf token in local storage. It is ok to do this even when
-                // "Remember me" wasn't selected because this token is not usable
-                // without its cookie-based counterpart. When "Remember me" is false,
-                // the cookie is not persisted.
-                await pxt.storage.shared.setAsync(AUTH_CONTAINER, CSRF_TOKEN_KEY, authToken);
-                pxt.tickEvent('auth.login.success', { 'provider': loginState.idp });
-            } while (false);
-            // Clear url parameters and redirect to the callback location.
-            const hash = callbackState.hash.startsWith('#') ? callbackState.hash : `#${callbackState.hash}`;
-            const params = pxt.Util.stringifyQueryString('', callbackState.params);
-            const pathname = loginState.callbackPathname.startsWith('/') ? loginState.callbackPathname : `/${loginState.callbackPathname}`;
-            const redirect = `${pathname}${hash}${params}`;
-            window.location.href = redirect;
-        }
-        auth.loginCallbackAsync = loginCallbackAsync;
-        function identityProviders() {
-            var _a, _b;
-            return Object.keys(((_b = (_a = pxt.appTarget) === null || _a === void 0 ? void 0 : _a.cloud) === null || _b === void 0 ? void 0 : _b.cloudProviders) || {})
-                .map(id => pxt.appTarget.cloud.cloudProviders[id])
-                .filter(prov => prov.identity)
-                .sort((a, b) => a.order - b.order);
-        }
-        auth.identityProviders = identityProviders;
-        function identityProvider(id) {
-            return identityProviders().filter(prov => prov.id === id).shift();
-        }
-        auth.identityProvider = identityProvider;
-        function hasIdentity() {
-            return !authDisabled && !pxt.BrowserUtils.isPxtElectron() && identityProviders().length > 0;
-        }
-        auth.hasIdentity = hasIdentity;
-        function idpEnabled(idp) {
-            return identityProviders().filter(prov => prov.id === idp).length > 0;
-        }
-        function enableAuth(enabled = true) {
-            authDisabled = !enabled;
-        }
-        auth.enableAuth = enableAuth;
-        function userName(user) {
-            var _a, _b, _c, _d;
-            return (_d = (_b = (_a = user === null || user === void 0 ? void 0 : user.idp) === null || _a === void 0 ? void 0 : _a.displayName) !== null && _b !== void 0 ? _b : (_c = user === null || user === void 0 ? void 0 : user.idp) === null || _c === void 0 ? void 0 : _c.username) !== null && _d !== void 0 ? _d : EMPTY_USERNAME;
-        }
-        auth.userName = userName;
-        function userInitials(user) {
-            const username = pxt.auth.userName(user);
-            return ts.pxtc.Util.initials(username);
-        }
-        auth.userInitials = userInitials;
-        function generateUserProfilePicDataUrl(profile) {
-            var _a, _b;
-            if ((_b = (_a = profile === null || profile === void 0 ? void 0 : profile.idp) === null || _a === void 0 ? void 0 : _a.picture) === null || _b === void 0 ? void 0 : _b.encoded) {
-                const url = window.URL || window.webkitURL;
-                try {
-                    // Decode the base64 image to a data URL.
-                    const decoded = pxt.Util.stringToUint8Array(atob(profile.idp.picture.encoded));
-                    const blob = new Blob([decoded], { type: profile.idp.picture.mimeType });
-                    profile.idp.picture.dataUrl = url.createObjectURL(blob);
-                }
-                catch (_c) { }
-            }
-        }
-        auth.generateUserProfilePicDataUrl = generateUserProfilePicDataUrl;
-        /**
-         * Checks only the ID and sourceURL
-         */
-        function badgeEquals(badgeA, badgeB) {
-            return badgeA.id === badgeB.id && badgeA.sourceURL === badgeB.sourceURL;
-        }
-        auth.badgeEquals = badgeEquals;
-        function hasBadge(preferences, badge) {
-            return preferences.badges.some(toCheck => badgeEquals(toCheck, badge));
-        }
-        auth.hasBadge = hasBadge;
-    })(auth = pxt.auth || (pxt.auth = {}));
-})(pxt || (pxt = {}));
 // Needs to be in its own file to avoid a circular dependency: util.ts -> main.ts -> util.ts
 var pxt;
 (function (pxt) {
@@ -799,19 +230,6 @@ var pxtc = ts.pxtc;
                 return "\"" + jsStringQuote(s) + "\"";
             }
             Util.jsStringLiteral = jsStringLiteral;
-            function initials(username) {
-                if (/^\w+@/.test(username)) {
-                    // Looks like an email address. Return first two characters.
-                    const initials = username.match(/^\w\w/);
-                    return initials.shift().toUpperCase();
-                }
-                else {
-                    // Parse the user name for user initials
-                    const initials = username.match(/\b\w/g) || [];
-                    return ((initials.shift() || '') + (initials.pop() || '')).toUpperCase();
-                }
-            }
-            Util.initials = initials;
             // Localization functions. Please port any modifications over to pxtsim/localization.ts
             let _localizeLang = "en";
             let _localizeStrings = {};
@@ -982,14 +400,14 @@ var pxtc = ts.pxtc;
             }
             Util.lf_va = lf_va;
             function lf(format, ...args) {
-                return lf_va(format, args); // @ignorelf@
+                return lf_va(format, args);
             }
             Util.lf = lf;
             /**
              * Similar to lf but the string do not get extracted into the loc file.
              */
             function rlf(format, ...args) {
-                return lf_va(format, args); // @ignorelf@
+                return lf_va(format, args);
             }
             Util.rlf = rlf;
             function lookup(m, key) {
@@ -1263,18 +681,6 @@ var ts;
                 return arr;
             }
             Util.reversed = reversed;
-            function arrayEquals(a, b, compare = (c, d) => c === d) {
-                if (a == b)
-                    return true;
-                if (!a && b || !b && a || a.length !== b.length)
-                    return false;
-                for (let i = 0; i < a.length; i++) {
-                    if (!compare(a[i], b[i]))
-                        return false;
-                }
-                return true;
-            }
-            Util.arrayEquals = arrayEquals;
             function iterMap(m, f) {
                 Object.keys(m).forEach(k => f(k, m[k]));
             }
@@ -1550,18 +956,6 @@ var ts;
                 return r;
             }
             Util.toSet = toSet;
-            function deepCopy(src) {
-                if (typeof src !== "object" || src === null) {
-                    return src;
-                }
-                const dst = Array.isArray(src) ? [] : {};
-                for (const key in src) {
-                    const value = src[key];
-                    dst[key] = deepCopy(value);
-                }
-                return dst;
-            }
-            Util.deepCopy = deepCopy;
             function toArray(a) {
                 if (Array.isArray(a)) {
                     return a;
@@ -1866,11 +1260,11 @@ var ts;
             }
             Util.unicodeToChar = unicodeToChar;
             function escapeForRegex(str) {
-                return str === null || str === void 0 ? void 0 : str.replace(/[\-\[\]\/\{\}\(\)\*\+\?\.\\\^\$\|]/g, "\\$&");
+                return str.replace(/[\-\[\]\/\{\}\(\)\*\+\?\.\\\^\$\|]/g, "\\$&");
             }
             Util.escapeForRegex = escapeForRegex;
             function stripUrlProtocol(str) {
-                return str === null || str === void 0 ? void 0 : str.replace(/.*?:\/\//g, "");
+                return str.replace(/.*?:\/\//g, "");
             }
             Util.stripUrlProtocol = stripUrlProtocol;
             function normalizePath(path) {
@@ -2213,7 +1607,6 @@ var ts;
                 "bn": { englishName: "Bengali", localizedName: "বাংলা" },
                 "ca": { englishName: "Catalan", localizedName: "Català" },
                 "cs": { englishName: "Czech", localizedName: "Čeština" },
-                "cy": { englishName: "Welsh", localizedName: "Cymraeg" },
                 "da": { englishName: "Danish", localizedName: "Dansk" },
                 "de": { englishName: "German", localizedName: "Deutsch" },
                 "el": { englishName: "Greek", localizedName: "Ελληνικά" },
@@ -2269,7 +1662,7 @@ var ts;
                 "ur-PK": { englishName: "Urdu (Pakistan)", localizedName: "اردو (پاکستان)" },
                 "vi": { englishName: "Vietnamese", localizedName: "Tiếng việt" },
                 "zh-CN": { englishName: "Chinese (Simplified)", localizedName: "简体中文" },
-                "zh-TW": { englishName: "Chinese (Traditional)", localizedName: "繁體中文" },
+                "zh-TW": { englishName: "Chinese (Traditional)", localizedName: "繁体中文" },
             };
             function isLocaleEnabled(code) {
                 let [lang, baseLang] = Util.normalizeLanguageCode(code);
@@ -2605,146 +1998,6 @@ var ts;
                 });
             }
             Util.decodeBlobAsync = decodeBlobAsync;
-            function parseQueryString(qs) {
-                let r = {};
-                qs.replace(/\+/g, " ").replace(/([^#?&=]+)=([^#?&=]*)/g, (f, k, v) => {
-                    r[decodeURIComponent(k)] = decodeURIComponent(v);
-                    return "";
-                });
-                return r;
-            }
-            Util.parseQueryString = parseQueryString;
-            function stringifyQueryString(url, qs) {
-                for (let k of Object.keys(qs)) {
-                    if (url.indexOf("?") >= 0) {
-                        url += "&";
-                    }
-                    else {
-                        url += "?";
-                    }
-                    url += encodeURIComponent(k) + "=" + encodeURIComponent(qs[k]);
-                }
-                return url;
-            }
-            Util.stringifyQueryString = stringifyQueryString;
-            function cloneTargetBundle(target) {
-                target = Object.assign({}, target);
-                const apiInfo = target.apiInfo;
-                delete target.apiInfo;
-                const bundleddirs = target.bundleddirs;
-                delete target.bundleddirs;
-                const bundledpkgs = target.bundledpkgs;
-                delete target.bundledpkgs;
-                const tutorialInfo = target.tutorialInfo;
-                delete target.tutorialInfo;
-                const res = Util.clone(target);
-                if (apiInfo) {
-                    res.apiInfo = {};
-                    for (const key of Object.keys(apiInfo)) {
-                        const apis = apiInfo[key].apis;
-                        res.apiInfo[key] = {
-                            sha: apiInfo[key].sha,
-                            apis: {
-                                jres: Object.assign({}, apis.jres),
-                                byQName: cloneApis(apis.byQName)
-                            }
-                        };
-                    }
-                }
-                if (bundleddirs) {
-                    res.bundleddirs = [...bundleddirs];
-                }
-                if (bundledpkgs) {
-                    res.bundledpkgs = {};
-                    for (const key of Object.keys(bundledpkgs)) {
-                        res.bundledpkgs[key] = Object.assign({}, bundledpkgs[key]);
-                    }
-                }
-                if (tutorialInfo) {
-                    res.tutorialInfo = {};
-                    for (const key of Object.keys(tutorialInfo)) {
-                        const built = tutorialInfo[key];
-                        res.tutorialInfo[key] = {
-                            hash: built.hash,
-                            usedBlocks: Object.assign({}, built.usedBlocks),
-                            snippetBlocks: Object.assign({}, built.snippetBlocks)
-                        };
-                    }
-                }
-                return res;
-            }
-            Util.cloneTargetBundle = cloneTargetBundle;
-            function cloneApis(byQName) {
-                const res = {};
-                for (const key of Object.keys(byQName)) {
-                    res[key] = cloneSymbolInfo(byQName[key]);
-                }
-                return res;
-            }
-            Util.cloneApis = cloneApis;
-            function cloneSymbolInfo(sym) {
-                var _a;
-                return {
-                    // FIXME: This is a little dangerous, because we do edit the symbol attributes in some places
-                    // for localization. However, most of those edits are to top-level properties and only edits
-                    // to child objects matter so it *should* be fine
-                    attributes: Object.assign({}, sym.attributes),
-                    parameters: (_a = sym.parameters) === null || _a === void 0 ? void 0 : _a.map(cloneParameterDesc),
-                    extendsTypes: sym.extendsTypes ? [...sym.extendsTypes] : undefined,
-                    pkgs: sym.pkgs ? [...sym.pkgs] : undefined,
-                    combinedProperties: sym.combinedProperties ? [...sym.combinedProperties] : undefined,
-                    name: sym.name,
-                    namespace: sym.namespace,
-                    fileName: sym.fileName,
-                    kind: sym.kind,
-                    retType: sym.retType,
-                    isInstance: sym.isInstance,
-                    isContextual: sym.isContextual,
-                    qName: sym.qName,
-                    pkg: sym.pkg,
-                    snippet: sym.snippet,
-                    snippetName: sym.snippetName,
-                    snippetWithMarkers: sym.snippetWithMarkers,
-                    pySnippet: sym.pySnippet,
-                    pySnippetName: sym.pySnippetName,
-                    pySnippetWithMarkers: sym.pySnippetWithMarkers,
-                    blockFields: sym.blockFields,
-                    isReadOnly: sym.isReadOnly,
-                    pyName: sym.pyName,
-                    pyQName: sym.pyQName,
-                    snippetAddsDefinitions: sym.snippetAddsDefinitions,
-                };
-            }
-            Util.cloneSymbolInfo = cloneSymbolInfo;
-            function cloneParameterDesc(param) {
-                var _a, _b;
-                return {
-                    name: param.name,
-                    description: param.description,
-                    type: param.type,
-                    pyTypeString: param.pyTypeString,
-                    initializer: param.initializer,
-                    default: param.default,
-                    properties: (_a = param.properties) === null || _a === void 0 ? void 0 : _a.map(clonePropertyDesc),
-                    handlerParameters: (_b = param.handlerParameters) === null || _b === void 0 ? void 0 : _b.map(clonePropertyDesc),
-                    options: param.options ? pxtc.U.clone(param.options) : undefined,
-                    isEnum: param.isEnum
-                };
-            }
-            function clonePropertyDesc(prop) {
-                return {
-                    name: prop.name,
-                    type: prop.type
-                };
-            }
-            function toUTF8Array(s) {
-                return (new TextEncoder()).encode(s);
-            }
-            Util.toUTF8Array = toUTF8Array;
-            function fromUTF8Array(s) {
-                return (new TextDecoder()).decode(s);
-            }
-            Util.fromUTF8Array = fromUTF8Array;
         })(Util = pxtc.Util || (pxtc.Util = {}));
     })(pxtc = ts.pxtc || (ts.pxtc = {}));
 })(ts || (ts = {}));
@@ -2924,391 +2177,10 @@ var ts;
             }
             BrowserImpl.sha256buffer = sha256buffer;
             function sha256string(s) {
-                pxt.perf.measureStart("sha256buffer");
-                const res = sha256buffer(pxtc.Util.toUTF8Array(s));
-                pxt.perf.measureEnd("sha256buffer");
-                return res;
+                return sha256buffer(pxtc.Util.stringToUint8Array(pxtc.Util.toUTF8(s)));
             }
             BrowserImpl.sha256string = sha256string;
         })(BrowserImpl = pxtc.BrowserImpl || (pxtc.BrowserImpl = {}));
-    })(pxtc = ts.pxtc || (ts.pxtc = {}));
-})(ts || (ts = {}));
-(function (ts) {
-    var pxtc;
-    (function (pxtc) {
-        var jsonPatch;
-        (function (jsonPatch) {
-            const objOps = {
-                add: (obj, key, value) => {
-                    if (typeof obj !== 'object')
-                        throw new Error("jsonPatch: expected object type");
-                    if (key in obj)
-                        throw new Error(`jsonPatch: object already contains key ${key}`);
-                    obj[key] = value;
-                },
-                replace: (obj, key, value) => {
-                    if (typeof obj !== 'object')
-                        throw new Error("jsonPatch: expected object type");
-                    obj[key] = value;
-                },
-                remove: (obj, key) => {
-                    if (typeof obj !== 'object')
-                        throw new Error("jsonPatch: expected object type");
-                    delete obj[key];
-                },
-            };
-            const arrOps = {
-                add: (arr, key, value) => {
-                    if (!Array.isArray(arr))
-                        throw new Error("jsonPatch: expected array type");
-                    if (key in arr)
-                        throw new Error(`jsonPatch: key ${key} already exists in array`);
-                    if (typeof key === 'number') {
-                        if (key === Math.floor(key)) {
-                            arr.splice(key, 0, value);
-                            return;
-                        }
-                    }
-                    arr[key] = value;
-                },
-                replace: (arr, key, value) => {
-                    if (!Array.isArray(arr))
-                        throw new Error("jsonPatch: expected array type");
-                    if (typeof key === 'number') {
-                        if (key === Math.floor(key)) {
-                            arr.splice(key, 1, value);
-                            return;
-                        }
-                    }
-                    arr[key] = value;
-                },
-                remove: (arr, key) => {
-                    if (!Array.isArray(arr))
-                        throw new Error("jsonPatch: expected array type");
-                    if (typeof key === 'number') {
-                        if (key === Math.floor(key)) {
-                            arr.splice(key, 1);
-                            return;
-                        }
-                    }
-                    delete arr[key];
-                },
-            };
-            /**
-             * Returns the diff of two objects as a set of change operations, following the
-             * "JSON Patch" format: https://datatracker.ietf.org/doc/html/rfc6902 (with a
-             * small difference to the way paths are encoded).
-             */
-            function diff(oldObj, newObj) {
-                const diff = {
-                    add: [], remove: [], replace: []
-                };
-                function _resolveKey(refObj, key) {
-                    if (!Array.isArray(refObj))
-                        return key;
-                    const nkey = Number.parseFloat(key);
-                    return Number.isNaN(nkey) ? key : nkey;
-                }
-                function _diff(oldObj, newObj, basePath) {
-                    if (Object.is(oldObj, newObj)) {
-                        return;
-                    }
-                    newObj = newObj || {};
-                    oldObj = oldObj || {};
-                    for (let baseKey of Object.keys(oldObj)) {
-                        if (!(baseKey in newObj)) {
-                            const key = _resolveKey(oldObj, baseKey);
-                            // key exists in oldObj but not in newObj -> remove op
-                            diff.remove.push({
-                                op: 'remove',
-                                path: basePath.concat(key)
-                            });
-                        }
-                    }
-                    for (const baseKey of Object.keys(newObj)) {
-                        const oldVal = oldObj[baseKey];
-                        const newVal = newObj[baseKey];
-                        const key = _resolveKey(newObj, baseKey);
-                        if (!(key in oldObj)) {
-                            if (newObj[key] !== undefined) {
-                                // key exists in newObj but not in oldObj -> add op
-                                if (basePath.length) {
-                                    diff.add.push({
-                                        op: 'add',
-                                        path: basePath,
-                                        value: Array.isArray(newObj) ? [] : {}
-                                    });
-                                }
-                                diff.add.push({
-                                    op: 'add',
-                                    path: basePath.concat(key),
-                                    value: newVal
-                                });
-                            }
-                        }
-                        else if (typeof oldVal !== 'object' && typeof newVal !== 'object' && oldVal !== newVal) {
-                            // Leaf nodes of same type with differing values -> replace op
-                            diff.replace.push({
-                                op: 'replace',
-                                path: basePath.concat(key),
-                                value: newVal
-                            });
-                        }
-                        else if (typeof oldVal !== typeof newVal || Array.isArray(oldVal) !== Array.isArray(newVal)) {
-                            // Type changed -> replace op
-                            diff.replace.push({
-                                op: 'replace',
-                                path: basePath.concat(key),
-                                value: newVal
-                            });
-                        }
-                        else {
-                            // Recurse
-                            _diff(oldVal, newVal, basePath.concat(key));
-                        }
-                    }
-                }
-                _diff(oldObj, newObj, []);
-                return [...diff.remove.reverse(), ...diff.replace, ...diff.add.sort((a, b) => a.path.length - b.path.length)];
-            }
-            jsonPatch.diff = diff;
-            /**
-             * Applies a set of JSON Patch operations to the object.
-             */
-            function patchInPlace(obj, ops) {
-                if (!obj || typeof obj !== 'object') {
-                    throw new Error("jsonPatch: Must be an object or an array.");
-                }
-                for (const op of ops) {
-                    const path = op.path.slice();
-                    const lastKey = path.pop();
-                    if (lastKey == null) {
-                        throw new Error("jsonPatch: missing last key");
-                    }
-                    let parent = obj;
-                    // Find parent object of lastKey
-                    let currKey = path.shift();
-                    while (currKey != null) {
-                        if (!(currKey in parent)) {
-                            throw new Error(`jsonPatch: missing parent element ${currKey}`);
-                        }
-                        parent = parent[currKey];
-                        currKey = path.shift();
-                    }
-                    if (Array.isArray(parent) && typeof lastKey !== 'number') {
-                        throw new Error(`jsonPatch: expected numeric index for array object`);
-                    }
-                    const ops = Array.isArray(parent) ? arrOps : objOps;
-                    if (op.op === 'remove') {
-                        ops.remove(parent, lastKey);
-                    }
-                    else if (op.op === 'add' && !(lastKey in parent)) {
-                        ops.add(parent, lastKey, op.value);
-                    }
-                    else if (op.op === 'replace') {
-                        ops.replace(parent, lastKey, op.value);
-                    }
-                }
-            }
-            jsonPatch.patchInPlace = patchInPlace;
-            function opsAreEqual(a, b) {
-                return (a.op === b.op && pxtc.U.arrayEquals(a.path, b.path));
-            }
-            jsonPatch.opsAreEqual = opsAreEqual;
-        })(jsonPatch = pxtc.jsonPatch || (pxtc.jsonPatch = {}));
-    })(pxtc = ts.pxtc || (ts.pxtc = {}));
-})(ts || (ts = {}));
-(function (ts) {
-    var pxtc;
-    (function (pxtc) {
-        var jsonPatch;
-        (function (jsonPatch) {
-            var tests;
-            (function (tests_1) {
-                function diffTests() {
-                    const tests = [
-                        {
-                            comment: "test 1",
-                            obja: { a: 4, b: 5 },
-                            objb: { a: 3, b: 5 },
-                            expected: [
-                                { op: "replace", path: ['a'], value: 3 }
-                            ]
-                        },
-                        {
-                            comment: "test 2",
-                            obja: { a: 3, b: 5 },
-                            objb: { a: 4, c: 5 },
-                            expected: [
-                                { op: "remove", path: ['b'] },
-                                { op: "replace", path: ['a'], value: 4 },
-                                { op: "add", path: ['c'], value: 5 }
-                            ]
-                        },
-                        {
-                            comment: "test 3",
-                            obja: { a: 4, b: [1, 2, 3] },
-                            objb: { a: 3, b: [1, 2, 4] },
-                            expected: [
-                                { op: "replace", path: ['a'], value: 3 },
-                                { op: "replace", path: ['b', 2], value: 4 }
-                            ]
-                        },
-                        {
-                            comment: "test 4",
-                            obja: { a: 3, b: [1, 2, 4] },
-                            objb: { a: 3, b: [1, 2, 4, 5] },
-                            expected: [
-                                { op: "add", path: ['b'], value: [] },
-                                { op: "add", path: ['b', 3], value: 5 }
-                            ]
-                        },
-                        {
-                            comment: "test 5",
-                            obja: { a: 4, b: { c: 3 } },
-                            objb: { a: 4, b: { c: 4 } },
-                            expected: [
-                                { op: "replace", path: ['b', 'c'], value: 4 }
-                            ]
-                        },
-                        {
-                            comment: "test 6",
-                            obja: { a: 4, b: { c: 4 } },
-                            objb: { a: 5, b: { d: 4 } },
-                            expected: [
-                                { op: "remove", path: ['b', 'c'] },
-                                { op: "replace", path: ['a'], value: 5 },
-                                { op: "add", path: ['b'], value: {} },
-                                { op: "add", path: ['b', 'd'], value: 4 }
-                            ]
-                        },
-                        {
-                            comment: "test 7",
-                            obja: { a: 4, b: [2, "foo"] },
-                            objb: { a: 4, b: [2, "foo", ["this", "that"]] },
-                            expected: [
-                                { op: "add", path: ['b'], value: [] },
-                                { op: "add", path: ['b', 2], value: ["this", "that"] }
-                            ]
-                        }
-                    ];
-                    for (const test of tests) {
-                        console.log(test.comment);
-                        const patches = ts.pxtc.jsonPatch.diff(test.obja, test.objb);
-                        if (deepEqual(patches, test.expected)) {
-                            console.log("succeeded");
-                        }
-                        else {
-                            console.error("FAILED");
-                            console.log("got", patches);
-                            console.log("exp", test.expected);
-                        }
-                    }
-                }
-                tests_1.diffTests = diffTests;
-                function patchTests() {
-                    const tests = [
-                        {
-                            comment: "test 1",
-                            obj: { a: "foo", b: [4, 11] },
-                            patches: [
-                                { op: "remove", path: ['b'] },
-                                { op: "replace", path: ['a'], value: 4 },
-                                { op: "add", path: ['c'], value: 5 }
-                            ],
-                            expected: { a: 4, c: 5 }
-                        },
-                        {
-                            comment: "test 2",
-                            obj: { a: 4, b: [1, 2, 3] },
-                            patches: [
-                                { op: "replace", path: ['a'], value: 3 },
-                                { op: "replace", path: ['b', 2], value: 4 },
-                                { op: "add", path: ['b', 3], value: 9 }
-                            ],
-                            expected: { a: 3, b: [1, 2, 4, 9] }
-                        },
-                        {
-                            comment: "test 3",
-                            obj: { a: 4, b: { c: 3 } },
-                            patches: [
-                                { op: "replace", path: ['a'], value: 5 },
-                                { op: "remove", path: ['b', 'c'] },
-                                { op: "add", path: ['b', 'd'], value: 4 }
-                            ],
-                            expected: { a: 5, b: { d: 4 } }
-                        },
-                        {
-                            comment: "test 4",
-                            obj: { a: 4 },
-                            patches: [
-                                { op: "add", path: ['b'], value: [] },
-                                { op: "add", path: ['b', 0], value: "foo" },
-                                { op: "add", path: ['b', 1], value: "bar" }
-                            ],
-                            expected: { a: 4, b: ["foo", "bar"] },
-                            validate: (obj) => {
-                                return obj['b'] && obj['b'].forEach;
-                            }
-                        }
-                    ];
-                    for (const test of tests) {
-                        console.log(test.comment);
-                        ts.pxtc.jsonPatch.patchInPlace(test.obj, test.patches);
-                        const equal = deepEqual(test.obj, test.expected);
-                        const succeeded = equal && test.validate ? test.validate(test.obj) : true;
-                        if (succeeded) {
-                            console.log("succeeded");
-                        }
-                        else if (test.expected) {
-                            console.error("FAILED");
-                            console.log("got", test.obj);
-                            console.log("exp", test.expected);
-                        }
-                    }
-                }
-                tests_1.patchTests = patchTests;
-                function deepEqual(a, b) {
-                    if (a === b) {
-                        return true;
-                    }
-                    if (a && b && typeof a === 'object' && typeof b === 'object') {
-                        const arrA = Array.isArray(a);
-                        const arrB = Array.isArray(b);
-                        if (arrA && arrB) {
-                            if (a.length !== b.length) {
-                                return false;
-                            }
-                            for (let i = 0; i < a.length; ++i) {
-                                if (!deepEqual(a[i], b[i])) {
-                                    return false;
-                                }
-                            }
-                            return true;
-                        }
-                        if (arrA !== arrB) {
-                            return false;
-                        }
-                        const keysA = Object.keys(a);
-                        if (keysA.length !== Object.keys(b).length) {
-                            return false;
-                        }
-                        for (const key of keysA) {
-                            if (!b.hasOwnProperty(key)) {
-                                return false;
-                            }
-                            if (!deepEqual(a[key], b[key])) {
-                                return false;
-                            }
-                        }
-                        return true;
-                    }
-                    // True if both are NaN, false otherwise
-                    return a !== a && b !== b;
-                }
-                ;
-            })(tests = jsonPatch.tests || (jsonPatch.tests = {}));
-        })(jsonPatch = pxtc.jsonPatch || (pxtc.jsonPatch = {}));
     })(pxtc = ts.pxtc || (ts.pxtc = {}));
 })(ts || (ts = {}));
 /// <reference path="../localtypings/pxtpackage.d.ts"/>
@@ -3344,7 +2216,7 @@ var pxt;
     function setAppTarget(trg) {
         pxt.appTarget = trg || {};
         patchAppTarget();
-        savedAppTarget = pxt.U.cloneTargetBundle(pxt.appTarget);
+        savedAppTarget = pxt.U.clone(pxt.appTarget);
     }
     pxt.setAppTarget = setAppTarget;
     let apiInfo;
@@ -3472,8 +2344,6 @@ var pxt;
         }
         if (!comp.switches)
             comp.switches = {};
-        if (comp.nativeType == pxtc.NATIVE_TYPE_VM)
-            comp.sourceMap = true;
         pxt.U.jsonCopyFrom(comp.switches, savedSwitches);
         // JS ref counting currently not supported
         comp.jsRefCounting = false;
@@ -3553,7 +2423,7 @@ var pxt;
     function reloadAppTargetVariant(temporary = false) {
         pxt.perf.measureStart("reloadAppTargetVariant");
         const curr = temporary ? "" : JSON.stringify(pxt.appTarget);
-        pxt.appTarget = pxt.U.cloneTargetBundle(savedAppTarget);
+        pxt.appTarget = pxt.U.clone(savedAppTarget);
         if (pxt.appTargetVariant) {
             const v = pxt.appTarget.variants && pxt.appTarget.variants[pxt.appTargetVariant];
             if (v)
@@ -3728,16 +2598,11 @@ var pxt;
     pxt.TUTORIAL_CODE_STOP = "_onCodeStop.ts";
     pxt.TUTORIAL_INFO_FILE = "tutorial-info-cache.json";
     pxt.TUTORIAL_CUSTOM_TS = "tutorial.custom.ts";
-    pxt.BREAKPOINT_TABLET = 991; // TODO (shakao) revisit when tutorial stuff is more settled
     function outputName(trg = null) {
         if (!trg)
             trg = pxt.appTarget.compile;
-        if (trg.nativeType == ts.pxtc.NATIVE_TYPE_VM) {
-            if (trg.useESP)
-                return trg.useUF2 ? ts.pxtc.BINARY_UF2 : ts.pxtc.BINARY_ESP;
-            else
-                return ts.pxtc.BINARY_PXT64;
-        }
+        if (trg.nativeType == ts.pxtc.NATIVE_TYPE_VM)
+            return trg.useESP ? ts.pxtc.BINARY_ESP : ts.pxtc.BINARY_PXT64;
         else if (trg.useUF2 && !trg.switches.rawELF)
             return ts.pxtc.BINARY_UF2;
         else if (trg.useELF)
@@ -3760,7 +2625,7 @@ var pxt;
         // The JS Math functions supported in the blocks. The order of this array
         // determines the order of the dropdown in the math_js_op block
         blocks.MATH_FUNCTIONS = {
-            unary: ["sqrt", "sin", "cos", "tan", "asin", "acos"],
+            unary: ["sqrt", "sin", "cos", "tan"],
             binary: ["atan2"],
             infix: ["idiv", "imul"]
         };
@@ -3832,7 +2697,6 @@ var pxt;
                     shadowBlockId: def.shadowBlockId,
                     type: fn.namespace,
                     defaultValue: defaultValue,
-                    definitionIndex: defParameters.indexOf(def),
                     // Normally we pass ths actual parameter name, but the "this" parameter doesn't have one
                     fieldEditor: fieldEditor(defName, THIS_NAME),
                     fieldOptions: fieldOptions(defName, THIS_NAME),
@@ -3862,7 +2726,6 @@ var pxt;
                             type: p.type,
                             defaultValue: isVarOrArray ? (def.varName || p.default) : p.default,
                             definitionName: defName,
-                            definitionIndex: def ? defParameters.indexOf(def) : i,
                             shadowBlockId: def && def.shadowBlockId,
                             isOptional: defParameters ? defParameters.indexOf(def) >= optionalStart : false,
                             fieldEditor: fieldEditor(defName, p.name),
@@ -3911,25 +2774,6 @@ var pxt;
             });
         }
         blocks.hasHandler = hasHandler;
-        function getHelpUrl(fn) {
-            if (fn.attributes.help) {
-                const helpUrl = fn.attributes.help.replace(/^\//, '');
-                if (/^github:/.test(helpUrl)) {
-                    return helpUrl;
-                }
-                else if (helpUrl !== "none") {
-                    return "/reference/" + helpUrl;
-                }
-            }
-            else if (fn.pkg && !pxt.appTarget.bundledpkgs[fn.pkg]) { // added package
-                let anchor = fn.qName.toLowerCase().split('.');
-                if (anchor[0] == fn.pkg)
-                    anchor.shift();
-                return `/pkg/${fn.pkg}#${encodeURIComponent(anchor.join('-'))}`;
-            }
-            return undefined;
-        }
-        blocks.getHelpUrl = getHelpUrl;
         /**
          * Returns which Blockly block type to use for an argument reporter based
          * on the specified TypeScript type.
@@ -3940,9 +2784,6 @@ var pxt;
             let reporterType = "argument_reporter_custom";
             if (varType === "boolean" || varType === "number" || varType === "string") {
                 reporterType = `argument_reporter_${varType}`;
-            }
-            if (/^(?:Array<(?:.+)>)|(?:(?:.+)\[\])$/.test(varType)) {
-                reporterType = "argument_reporter_array";
             }
             return reporterType;
         }
@@ -4006,7 +2847,7 @@ var pxt;
                 'pxt_controls_for': {
                     name: pxt.Util.lf("a loop that repeats the number of times you say"),
                     tooltip: pxt.Util.lf("Have the variable '{0}' take on the values from 0 to the end number, counting by 1, and do the specified blocks."),
-                    url: '/blocks/loops/for',
+                    url: 'blocks/loops/for',
                     category: 'loops',
                     block: {
                         message0: pxt.Util.lf("for %1 from 0 to %2"),
@@ -4017,7 +2858,7 @@ var pxt;
                 'controls_simple_for': {
                     name: pxt.Util.lf("a loop that repeats the number of times you say"),
                     tooltip: pxt.Util.lf("Have the variable '{0}' take on the values from 0 to the end number, counting by 1, and do the specified blocks."),
-                    url: '/blocks/loops/for',
+                    url: 'blocks/loops/for',
                     category: 'loops',
                     block: {
                         message0: pxt.Util.lf("for %1 from 0 to %2"),
@@ -4028,7 +2869,7 @@ var pxt;
                 'pxt_controls_for_of': {
                     name: pxt.Util.lf("a loop that repeats for each value in an array"),
                     tooltip: pxt.Util.lf("Have the variable '{0}' take the value of each item in the array one by one, and do the specified blocks."),
-                    url: '/blocks/loops/for-of',
+                    url: 'blocks/loops/for-of',
                     category: 'loops',
                     block: {
                         message0: pxt.Util.lf("for element %1 of %2"),
@@ -4039,7 +2880,7 @@ var pxt;
                 'controls_for_of': {
                     name: pxt.Util.lf("a loop that repeats for each value in an array"),
                     tooltip: pxt.Util.lf("Have the variable '{0}' take the value of each item in the array one by one, and do the specified blocks."),
-                    url: '/blocks/loops/for-of',
+                    url: 'blocks/loops/for-of',
                     category: 'loops',
                     block: {
                         message0: pxt.Util.lf("for element %1 of %2"),
@@ -4129,8 +2970,6 @@ var pxt;
                         "sqrt": pxt.Util.lf("Returns the square root of the argument"),
                         "sin": pxt.Util.lf("Returns the sine of the argument"),
                         "cos": pxt.Util.lf("Returns the cosine of the argument"),
-                        "acos": pxt.Util.lf("Returns the arccosine of the argument"),
-                        "asine": pxt.Util.lf("Returns the arcsine of the argument"),
                         "tan": pxt.Util.lf("Returns the tangent of the argument"),
                         "atan2": pxt.Util.lf("Returns the arctangent of the quotient of the two arguments"),
                         "idiv": pxt.Util.lf("Returns the integer portion of the division operation on the two arguments"),
@@ -4145,8 +2984,6 @@ var pxt;
                         "sqrt": pxt.Util.lf("{id:op}square root"),
                         "sin": pxt.Util.lf("{id:op}sin"),
                         "cos": pxt.Util.lf("{id:op}cos"),
-                        "asin": pxt.Util.lf("{id:op}asin"),
-                        "acos": pxt.Util.lf("{id:op}acos"),
                         "tan": pxt.Util.lf("{id:op}tan"),
                         "atan2": pxt.Util.lf("{id:op}atan2"),
                         "idiv": pxt.Util.lf("{id:op}integer ÷"),
@@ -4328,7 +3165,7 @@ var pxt;
                 'text': {
                     name: pxt.Util.lf("a piece of text"),
                     tooltip: pxt.Util.lf("A letter, word, or line of text."),
-                    url: '/types/string',
+                    url: 'types/string',
                     category: 'text',
                     block: {
                         search: pxt.Util.lf("a piece of text") // Only used for search; this string is not surfaced in the block's text
@@ -4337,7 +3174,7 @@ var pxt;
                 'text_length': {
                     name: pxt.Util.lf("number of characters in the string"),
                     tooltip: pxt.Util.lf("Returns the number of letters (including spaces) in the provided text."),
-                    url: '/reference/text/length',
+                    url: 'reference/text/length',
                     category: 'text',
                     block: {
                         TEXT_LENGTH_TITLE: pxt.Util.lf("length of %1")
@@ -4346,7 +3183,7 @@ var pxt;
                 'text_join': {
                     name: pxt.Util.lf("join items to create text"),
                     tooltip: pxt.Util.lf("Create a piece of text by joining together any number of items."),
-                    url: '/reference/text/join',
+                    url: 'reference/text/join',
                     category: 'text',
                     block: {
                         TEXT_JOIN_TITLE_CREATEWITH: pxt.Util.lf("join")
@@ -4355,7 +3192,7 @@ var pxt;
                 'procedures_defnoreturn': {
                     name: pxt.Util.lf("define the function"),
                     tooltip: pxt.Util.lf("Create a function."),
-                    url: '/types/function/define',
+                    url: 'types/function/define',
                     category: 'functions',
                     block: {
                         PROCEDURES_DEFNORETURN_TITLE: pxt.Util.lf("function"),
@@ -4365,7 +3202,7 @@ var pxt;
                 'procedures_callnoreturn': {
                     name: pxt.Util.lf("call the function"),
                     tooltip: pxt.Util.lf("Call the user-defined function."),
-                    url: '/types/function/call',
+                    url: 'types/function/call',
                     category: 'functions',
                     block: {
                         PROCEDURES_CALLNORETURN_TITLE: pxt.Util.lf("call function")
@@ -4374,7 +3211,7 @@ var pxt;
                 'function_return': {
                     name: pxt.Util.lf("return a value from within a function"),
                     tooltip: pxt.Util.lf("Return a value from within a user-defined function."),
-                    url: '/types/function/return',
+                    url: 'types/function/return',
                     category: 'functions',
                     block: {
                         message_with_value: pxt.Util.lf("return %1"),
@@ -4384,7 +3221,7 @@ var pxt;
                 'function_definition': {
                     name: pxt.Util.lf("define the function"),
                     tooltip: pxt.Util.lf("Create a function."),
-                    url: '/types/function/define',
+                    url: 'types/function/define',
                     category: 'functions',
                     block: {
                         FUNCTIONS_EDIT_OPTION: pxt.Util.lf("Edit Function")
@@ -4393,7 +3230,7 @@ var pxt;
                 'function_call': {
                     name: pxt.Util.lf("call the function"),
                     tooltip: pxt.Util.lf("Call the user-defined function."),
-                    url: '/types/function/call',
+                    url: 'types/function/call',
                     category: 'functions',
                     block: {
                         FUNCTIONS_CALL_TITLE: pxt.Util.lf("call"),
@@ -4403,7 +3240,7 @@ var pxt;
                 'function_call_output': {
                     name: pxt.Util.lf("call the function with a return value"),
                     tooltip: pxt.Util.lf("Call the user-defined function with a return value."),
-                    url: '/types/function/call',
+                    url: 'types/function/call',
                     category: 'functions',
                     block: {}
                 }
@@ -4465,10 +3302,6 @@ var pxt;
 (function (pxt) {
     var BrowserUtils;
     (function (BrowserUtils) {
-        function isDocumentVisible() {
-            return typeof window !== "undefined" && document.visibilityState === 'visible';
-        }
-        BrowserUtils.isDocumentVisible = isDocumentVisible;
         function isIFrame() {
             try {
                 return window && window.self !== window.top;
@@ -4482,10 +3315,6 @@ var pxt;
             return typeof navigator !== "undefined";
         }
         BrowserUtils.hasNavigator = hasNavigator;
-        function hasWindow() {
-            return typeof window !== "undefined";
-        }
-        BrowserUtils.hasWindow = hasWindow;
         function isWindows() {
             return hasNavigator() && /(Win32|Win64|WOW64)/i.test(navigator.platform);
         }
@@ -4533,15 +3362,14 @@ var pxt;
         Notes on browser detection
     
         Actually:             Claims to be:
-                              IE  MicrosoftEdge   Chrome  Safari  Firefox  NewEdge
+                              IE  MicrosoftEdge    Chrome  Safari  Firefox
                   IE          X                           X?
         Microsoft Edge                    X       X       X
                   Chrome                          X       X
                   Safari                                  X       X
                   Firefox                                         X
-                  New Edge                        X       X                X
     
-        I allow Opera to go about claiming to be Chrome because it might as well be. Same for Chromium-based Edge.
+        I allow Opera to go about claiming to be Chrome because it might as well be
         */
         //Microsoft Edge lies about its user agent and claims to be Chrome, but Microsoft Edge/Version
         //is always at the end
@@ -4549,11 +3377,6 @@ var pxt;
             return hasNavigator() && /Edge/i.test(navigator.userAgent);
         }
         BrowserUtils.isEdge = isEdge;
-        //Chromium-based Edge. Note that `isChrome()` also detects this browser, and that's ok. In most cases Chromium-Edge can be treated like Chrome. Use this method if you need to differentiate them.
-        function isChromiumEdge() {
-            return hasNavigator() && /Edg\//i.test(navigator.userAgent);
-        }
-        BrowserUtils.isChromiumEdge = isChromiumEdge;
         //IE11 also lies about its user agent, but has Trident appear somewhere in
         //the user agent. Detecting the different between IE11 and Microsoft Edge isn't
         //super-important because the UI is similar enough
@@ -4561,7 +3384,7 @@ var pxt;
             return hasNavigator() && /Trident/i.test(navigator.userAgent);
         }
         BrowserUtils.isIE = isIE;
-        //Microsoft Edge and IE11 lie about being Chrome. Chromium-based Edge ("Edgeium") will be detected as Chrome, that is ok. If you're looking for Edgeium, use `isChromiumEdge()`.
+        //Microsoft Edge and IE11 lie about being Chrome
         function isChrome() {
             return !isEdge() && !isIE() && !!navigator && (/Chrome/i.test(navigator.userAgent) || /Chromium/i.test(navigator.userAgent));
         }
@@ -4631,44 +3454,6 @@ var pxt;
             return isLocalHost() && !isElectron();
         }
         BrowserUtils.isLocalHostDev = isLocalHostDev;
-        function isSkillmapEditor() {
-            try {
-                return /skill(?:s?)Map=1/.test(window.location.href);
-            }
-            catch (e) {
-                return false;
-            }
-        }
-        BrowserUtils.isSkillmapEditor = isSkillmapEditor;
-        function isTabletSize() {
-            return (window === null || window === void 0 ? void 0 : window.innerWidth) < pxt.BREAKPOINT_TABLET;
-        }
-        BrowserUtils.isTabletSize = isTabletSize;
-        function isComputerSize() {
-            return (window === null || window === void 0 ? void 0 : window.innerWidth) >= pxt.BREAKPOINT_TABLET;
-        }
-        BrowserUtils.isComputerSize = isComputerSize;
-        function noSharedLocalStorage() {
-            try {
-                return /nosharedlocalstorage/i.test(window.location.href);
-            }
-            catch (e) {
-                return false;
-            }
-        }
-        BrowserUtils.noSharedLocalStorage = noSharedLocalStorage;
-        function useOldTutorialLayout() {
-            var _a, _b;
-            if ((_b = (_a = pxt.appTarget) === null || _a === void 0 ? void 0 : _a.appTheme) === null || _b === void 0 ? void 0 : _b.legacyTutorial)
-                return true;
-            try {
-                return (/tutorialview=old/.test(window.location.href));
-            }
-            catch (e) {
-                return false;
-            }
-        }
-        BrowserUtils.useOldTutorialLayout = useOldTutorialLayout;
         function hasPointerEvents() {
             return typeof window != "undefined" && !!window.PointerEvent;
         }
@@ -5544,7 +4329,7 @@ var pxt;
                 const hash = getTutorialCodeHash(code);
                 return this.db.getAsync(TutorialInfoIndexedDb.TABLE, key)
                     .then((res) => {
-                    if (res && res.hash == hash && (pxt.Util.now() - (res.time || 0)) < 86400000) {
+                    if (res && res.hash == hash) {
                         return res;
                     }
                     // delete stale db entry
@@ -5569,7 +4354,6 @@ var pxt;
                 });
                 const entry = {
                     id: key,
-                    time: pxt.Util.now(),
                     hash,
                     snippets,
                     blocks
@@ -5688,9 +4472,7 @@ var pxt;
                 const height = window.innerHeight || document.documentElement.clientHeight || document.body.clientHeight;
                 const left = ((width / 2) - (popUpWidth / 2)) + winLeft;
                 const top = ((height / 2) - (popUpHeight / 2)) + winTop;
-                const features = "width=" + popUpWidth + ", height=" + popUpHeight + ", top=" + top + ", left=" + left;
-                // Current CEF version does not like when features parameter is passed and just immediately rejects.
-                const popupWindow = window.open(url, title, !pxt.BrowserUtils.isIpcRenderer() ? features : undefined);
+                const popupWindow = window.open(url, title, "width=" + popUpWidth + ", height=" + popUpHeight + ", top=" + top + ", left=" + left);
                 if (popupWindow.focus) {
                     popupWindow.focus();
                 }
@@ -5698,7 +4480,7 @@ var pxt;
             }
             catch (e) {
                 // Error opening popup
-                pxt.tickEvent('pxt.popupError', { msg: e.message });
+                pxt.tickEvent('pxt.popupError', { url: url, msg: e.message });
                 return null;
             }
         }
@@ -5776,79 +4558,7 @@ var pxt;
             return `${url}${url.indexOf('?') > 0 ? "&" : "?"}rnd=${Math.random()}`;
         }
         BrowserUtils.cacheBustingUrl = cacheBustingUrl;
-        function legacyCopyText(element) {
-            element.focus();
-            element.setSelectionRange(0, 9999);
-            try {
-                const success = document.execCommand("copy");
-                pxt.debug('copy: ' + success);
-                return !!success;
-            }
-            catch (e) {
-                return false;
-            }
-        }
-        BrowserUtils.legacyCopyText = legacyCopyText;
     })(BrowserUtils = pxt.BrowserUtils || (pxt.BrowserUtils = {}));
-})(pxt || (pxt = {}));
-var pxt;
-(function (pxt) {
-    var cloud;
-    (function (cloud) {
-        cloud.cloudStatus = {
-            "none": {
-                value: "none",
-            },
-            "synced": {
-                value: "synced",
-                icon: "cloud-saved-b",
-                tooltip: lf("Project saved to cloud"),
-                shortStatus: lf("saved"),
-                longStatus: lf("Saved to cloud"),
-                indicator: "",
-            },
-            ["justSynced"]: {
-                value: "justSynced",
-                icon: "cloud-saved-b",
-                tooltip: lf("Project saved to cloud"),
-                shortStatus: lf("saved!"),
-                longStatus: lf("Saved to cloud!"),
-                indicator: "",
-            },
-            ["offline"]: {
-                value: "offline",
-                icon: "cloud-error-b",
-                tooltip: lf("Unable to connect to cloud"),
-                shortStatus: lf("offline"),
-                longStatus: lf("Offline"),
-                indicator: lf("offline"),
-            },
-            ["syncing"]: {
-                value: "syncing",
-                icon: "cloud-saving-b",
-                tooltip: lf("Saving project to cloud..."),
-                shortStatus: lf("saving..."),
-                longStatus: lf("Saving to cloud..."),
-                indicator: lf("syncing..."),
-            },
-            ["conflict"]: {
-                value: "conflict",
-                icon: "cloud-error-b",
-                tooltip: lf("Project was edited in two places and the changes conflict"),
-                shortStatus: lf("conflict!"),
-                longStatus: lf("Project has a conflict!"),
-                indicator: "!"
-            },
-            ["localEdits"]: {
-                value: "localEdits",
-                icon: "cloud-saving-b",
-                tooltip: lf("Saving project to the cloud..."),
-                shortStatus: lf("saving..."),
-                longStatus: lf("Saving to cloud..."),
-                indicator: "*"
-            },
-        };
-    })(cloud = pxt.cloud || (pxt.cloud = {}));
 })(pxt || (pxt = {}));
 var pxt;
 (function (pxt) {
@@ -5871,7 +4581,6 @@ var pxt;
         commands.electronDeployAsync = undefined; // A pointer to the Electron deploy function, so that targets can access it in their extension.ts
         commands.webUsbPairDialogAsync = undefined;
         commands.onTutorialCompleted = undefined;
-        commands.workspaceLoadedAsync = undefined;
     })(commands = pxt.commands || (pxt.commands = {}));
 })(pxt || (pxt = {}));
 /// <reference path="../localtypings/pxtarget.d.ts"/>
@@ -6134,7 +4843,7 @@ var pxt;
                     });
                 }
                 for (const fn of pkg.getFiles()) {
-                    if (["Makefile", "sdkconfig.defaults", "CMakeLists.txt"].indexOf(fn) >= 0 || U.endsWith(fn, ".mk")) {
+                    if (["Makefile", "sdkconfig.defaults", "CMakeLists.txt"].indexOf(fn) >= 0) {
                         res.generatedFiles["/" + fn] = pkg.host().readFile(pkg, fn);
                     }
                 }
@@ -6834,7 +5543,6 @@ var pxt;
                 });
                 res.generatedFiles["/codal.json"] = JSON.stringify(codalJson, null, 4) + "\n";
                 pxt.debug(`codal.json: ${res.generatedFiles["/codal.json"]}`);
-                res.codal = codalJson;
             }
             else if (isPlatformio) {
                 const iniLines = compileService.platformioIni.slice();
@@ -7115,11 +5823,11 @@ int main() {
                     hexurl = url + "/compile/" + extInfo.sha;
                     return pxt.U.httpGetTextAsync(hexurl + ".hex");
                 })
-                    .then(r => r, e => pxt.Cloud.privatePostAsync("compile/extension", { data: extInfo.compileData }, true)
+                    .then(r => r, e => pxt.Cloud.privatePostAsync("compile/extension", { data: extInfo.compileData })
                     .then(ret => new Promise((resolve, reject) => {
                     let retry = 0;
                     const delay = 8000; // ms
-                    const maxWait = 300000; // ms
+                    const maxWait = 120000; // ms
                     const startTry = pxt.U.now();
                     const tryGet = () => {
                         retry++;
@@ -8619,7 +7327,7 @@ var pxt;
             params["docsheader"] = theme.docsHeader || "Documentation";
             params["orgtitle"] = "MakeCode";
             const docsLogo = theme.docsLogo && U.htmlEscape(theme.docsLogo);
-            const orgLogo = (theme.organizationWideLogo || theme.organizationLogo) && U.htmlEscape(theme.organizationWideLogo || theme.organizationLogo);
+            const orgLogo = (theme.organizationLogo || theme.organizationWideLogo) && U.htmlEscape(theme.organizationLogo || theme.organizationWideLogo);
             const orglogomobile = theme.organizationLogo && U.htmlEscape(theme.organizationLogo);
             params["targetlogo"] = docsLogo ? `<img aria-hidden="true" role="presentation" class="ui ${theme.logoWide ? "small" : "mini"} image" src="${docsLogo}" />` : "";
             params["orglogo"] = orgLogo ? `<img aria-hidden="true" role="presentation" class="ui image" src="${orgLogo}" />` : "";
@@ -8691,8 +7399,6 @@ var pxt;
                 "printBtn",
                 "breadcrumb",
                 "targetlogo",
-                "orglogo",
-                "orglogomobile",
                 "github",
                 "JSON",
                 "appstoremeta",
@@ -8713,43 +7419,13 @@ var pxt;
         docs.prepTemplate = prepTemplate;
         function setupRenderer(renderer) {
             renderer.image = function (href, title, text) {
-                var _a, _b;
-                const endpointName = "makecodeprodmediaeastus-usea";
-                if (href.startsWith("youtube:")) {
-                    let out = '<div class="tutorial-video-embed"><iframe class="yt-embed" src="https://www.youtube.com/embed/' + href.split(":").pop()
-                        + '" title="' + text + '" frameborder="0" ' + 'allowFullScreen ' + 'allow="autoplay; picture-in-picture"></iframe></div>';
-                    return out;
+                let out = '<img class="ui image" src="' + href + '" alt="' + text + '"';
+                if (title) {
+                    out += ' title="' + title + '"';
                 }
-                else if (href.startsWith("azuremedia:")) {
-                    let videoID = href.split(":")[1];
-                    const flagsSplit = videoID.split("?");
-                    let startTime;
-                    let endTime;
-                    if (flagsSplit[1]) {
-                        videoID = flagsSplit[0];
-                        const passedParameters = flagsSplit[1];
-                        startTime = (_a = /start(?:time)?=(\d+)/i.exec(passedParameters)) === null || _a === void 0 ? void 0 : _a[1];
-                        endTime = (_b = /end(?:time)?=(\d+)/i.exec(passedParameters)) === null || _b === void 0 ? void 0 : _b[1];
-                    }
-                    const url = new URL(`https://${endpointName}.streaming.media.azure.net/${videoID}/manifest(format=mpd-time-csf).mpd`);
-                    if (startTime) {
-                        url.hash = `t=${startTime}`;
-                    }
-                    if (endTime) {
-                        url.searchParams.append("endTime", endTime);
-                    }
-                    let out = `<div class="tutorial-video-embed"><video class="ams-embed" controls src="${url.toString()}" /></div>`;
-                    return out;
-                }
-                else {
-                    let out = '<img class="ui image" src="' + href + '" alt="' + text + '"';
-                    if (title) {
-                        out += ' title="' + title + '"';
-                    }
-                    out += ' loading="lazy"';
-                    out += this.options.xhtml ? '/>' : '>';
-                    return out;
-                }
+                out += ' loading="lazy"';
+                out += this.options.xhtml ? '/>' : '>';
+                return out;
             };
             renderer.listitem = function (text) {
                 const m = /^\s*\[( |x)\]/i.exec(text);
@@ -8764,15 +7440,12 @@ var pxt;
                     text = m[1];
                     id = m[2];
                 }
+                else {
+                    id = raw.toLowerCase().replace(/[^\w]+/g, '-');
+                }
                 // remove tutorial macros
                 if (text)
                     text = text.replace(/@(fullscreen|unplugged|showdialog|showhint)/gi, '');
-                // remove brackets for hiding step title
-                if (text.match(/\{([\s\S]+)\}/))
-                    text = text.match(/\{([\s\S]+)\}/)[1].trim();
-                if (id === "") {
-                    id = text.toLowerCase().replace(/[^\w]+/g, '-');
-                }
                 return `<h${level} id="${this.options.headerPrefix}${id}">${text}</h${level}>`;
             };
         }
@@ -9430,8 +8103,8 @@ var pxt;
             const prj = {
                 name,
                 filesOverride: {
-                    [pxt.MAIN_BLOCKS]: `<xml xmlns="http://www.w3.org/1999/xhtml"></xml>`,
-                    [m[1] === "python" ? pxt.MAIN_PY : pxt.MAIN_TS]: source
+                    "main.blocks": `<xml xmlns="http://www.w3.org/1999/xhtml"></xml>`,
+                    [m[1] === "python" ? "main.py" : "main.ts"]: source
                 },
                 dependencies,
                 features,
@@ -9908,7 +8581,6 @@ var pxt;
         github.isOrgAsync = isOrgAsync;
         class MemoryGithubDb {
             constructor() {
-                this.latestVersions = {};
                 this.configs = {};
                 this.packages = {};
             }
@@ -9931,10 +8603,8 @@ var pxt;
                 return pxt.U.clone(cfg);
             }
             async loadConfigAsync(repopath, tag) {
-                if (!tag) {
-                    pxt.debug(`dep: default to master branch`);
+                if (!tag)
                     tag = "master";
-                }
                 // cache lookup
                 const key = `${repopath}/${tag}`;
                 let res = this.configs[key];
@@ -9957,19 +8627,9 @@ var pxt;
                 const cfg = await downloadTextAsync(repopath, tag, pxt.CONFIG_NAME);
                 return this.cacheConfig(key, cfg);
             }
-            async latestVersionAsync(repopath, config) {
-                let resolved = this.latestVersions[repopath];
-                if (!resolved) {
-                    pxt.debug(`dep: resolve latest version of ${repopath}`);
-                    this.latestVersions[repopath] = resolved = await pxt.github.latestVersionAsync(repopath, config, true, false);
-                }
-                return resolved;
-            }
             async loadPackageAsync(repopath, tag) {
-                if (!tag) {
-                    pxt.debug(`load pkg: default to master branch`);
+                if (!tag)
                     tag = "master";
-                }
                 // try using github proxy first
                 if (hasProxy()) {
                     try {
@@ -10285,48 +8945,44 @@ var pxt;
                 .then(resolveRefAsync, e => ghGetJsonAsync(`https://api.github.com/repos/${parsed.slug}/git/refs/heads/${tag}`)
                 .then(resolveRefAsync));
         }
-        async function pkgConfigAsync(repopath, tag, config) {
-            if (!tag)
-                tag = await github.db.latestVersionAsync(repopath, config);
-            return await github.db.loadConfigAsync(repopath, tag);
+        function pkgConfigAsync(repopath, tag = "master") {
+            return github.db.loadConfigAsync(repopath, tag);
         }
         github.pkgConfigAsync = pkgConfigAsync;
-        async function downloadPackageAsync(repoWithTag, config) {
+        function downloadPackageAsync(repoWithTag, config) {
             const p = parseRepoId(repoWithTag);
             if (!p) {
                 pxt.log('Unknown GitHub syntax');
-                return undefined;
+                return Promise.resolve(undefined);
             }
             if (isRepoBanned(p, config)) {
                 pxt.tickEvent("github.download.banned");
                 pxt.log('Github repo is banned');
-                return undefined;
+                return Promise.resolve(undefined);
             }
-            // always try to upgrade unbound versions
-            if (!p.tag) {
-                p.tag = await github.db.latestVersionAsync(p.slug, config);
-            }
-            const cached = await github.db.loadPackageAsync(p.fullName, p.tag);
-            const dv = upgradedDisablesVariants(config, repoWithTag);
-            if (dv) {
-                const cfg = pxt.Package.parseAndValidConfig(cached.files[pxt.CONFIG_NAME]);
-                if (cfg) {
-                    pxt.log(`auto-disable ${dv.join(",")} due to targetconfig entry for ${repoWithTag}`);
-                    cfg.disablesVariants = dv;
-                    cached.files[pxt.CONFIG_NAME] = pxt.Package.stringifyConfig(cfg);
+            return github.db.loadPackageAsync(p.fullName, p.tag)
+                .then(cached => {
+                const dv = upgradedDisablesVariants(config, repoWithTag);
+                if (dv) {
+                    const cfg = pxt.Package.parseAndValidConfig(cached.files[pxt.CONFIG_NAME]);
+                    if (cfg) {
+                        pxt.log(`auto-disable ${dv.join(",")} due to targetconfig entry for ${repoWithTag}`);
+                        cfg.disablesVariants = dv;
+                        cached.files[pxt.CONFIG_NAME] = pxt.Package.stringifyConfig(cfg);
+                    }
                 }
-            }
-            return cached;
+                return cached;
+            });
         }
         github.downloadPackageAsync = downloadPackageAsync;
-        async function downloadLatestPackageAsync(repo, useProxy, noCache) {
+        async function downloadLatestPackageAsync(repo) {
             const packageConfig = await pxt.packagesConfigAsync();
-            const tag = await pxt.github.latestVersionAsync(repo.slug, packageConfig, useProxy, noCache);
+            const tag = await pxt.github.latestVersionAsync(repo.slug, packageConfig);
             // download package into cache
             const repoWithTag = `${repo.fullName}#${tag}`;
             await pxt.github.downloadPackageAsync(repoWithTag, packageConfig);
             // return config
-            const config = await pkgConfigAsync(repo.fullName, tag, packageConfig);
+            const config = await pkgConfigAsync(repo.fullName, tag);
             const version = `github:${repoWithTag}`;
             return { version, config };
         }
@@ -10353,12 +9009,6 @@ var pxt;
             GitRepoStatus[GitRepoStatus["Approved"] = 1] = "Approved";
             GitRepoStatus[GitRepoStatus["Banned"] = 2] = "Banned";
         })(GitRepoStatus = github.GitRepoStatus || (github.GitRepoStatus = {}));
-        function isDefaultBranch(branch, repo) {
-            if (repo && repo.defaultBranch)
-                return branch === repo.defaultBranch;
-            return /^(main|master)$/.test(branch);
-        }
-        github.isDefaultBranch = isDefaultBranch;
         function listUserReposAsync() {
             const q = `{
   viewer {
@@ -10376,12 +9026,12 @@ var pxt;
         defaultBranchRef {
           name
         }
-        pxtjson: object(expression: "HEAD:pxt.json") {
+        pxtjson: object(expression: "master:pxt.json") {
           ... on Blob {
             text
           }
         }
-        readme: object(expression: "HEAD:README.md") {
+        readme: object(expression: "master:README.md") {
           ... on Blob {
             text
           }
@@ -10518,17 +9168,14 @@ var pxt;
             return false;
         }
         function isRepoBanned(repo, config) {
-            var _a, _b;
             if (isOrgBanned(repo, config))
                 return true;
             if (!config)
                 return false; // don't know
-            if (!repo)
+            if (!repo || !repo.fullName)
                 return true;
-            const repoFull = (_a = repo.fullName) === null || _a === void 0 ? void 0 : _a.toLowerCase();
-            const repoSlug = (_b = repo.slug) === null || _b === void 0 ? void 0 : _b.toLowerCase();
             if (config.bannedRepos
-                && config.bannedRepos.some(fn => fn && (fn.toLowerCase() == repoFull || fn.toLowerCase() == repoSlug)))
+                && config.bannedRepos.some(fn => fn.toLowerCase() == repo.fullName.toLowerCase()))
                 return true;
             return false;
         }
@@ -10542,15 +9189,13 @@ var pxt;
             return false;
         }
         function isRepoApproved(repo, config) {
-            var _a, _b;
             if (isOrgApproved(repo, config))
                 return true;
-            const repoFull = (_a = repo === null || repo === void 0 ? void 0 : repo.fullName) === null || _a === void 0 ? void 0 : _a.toLowerCase();
-            const repoSlug = (_b = repo === null || repo === void 0 ? void 0 : repo.slug) === null || _b === void 0 ? void 0 : _b.toLowerCase();
-            if (!(config === null || config === void 0 ? void 0 : config.approvedRepoLib) || !(repoFull || repoSlug))
+            if (!repo || !config)
                 return false;
-            if (config.approvedRepoLib[repoFull]
-                || config.approvedRepoLib[repoSlug])
+            if (repo.fullName
+                && config.approvedRepos
+                && config.approvedRepos.some(fn => fn.toLowerCase() == repo.fullName.toLowerCase()))
                 return true;
             return false;
         }
@@ -10666,16 +9311,15 @@ var pxt;
             return id.slice(0, 7) == "github:";
         }
         github.isGithubId = isGithubId;
-        function stringifyRepo(p, ignoreCase = false) {
-            return p ? "github:" + (ignoreCase ? p.fullName : p.fullName.toLowerCase()) + (p.tag ? `#${p.tag}` : '') : undefined;
+        function stringifyRepo(p) {
+            return p ? "github:" + p.fullName.toLowerCase() + "#" + (p.tag || "master") : undefined;
         }
         github.stringifyRepo = stringifyRepo;
-        function normalizeRepoId(id, defaultTag) {
+        function normalizeRepoId(id) {
             const gid = parseRepoId(id);
             if (!gid)
                 return undefined;
-            if (!gid.tag && defaultTag)
-                gid.tag = defaultTag;
+            gid.tag = gid.tag || "master";
             return stringifyRepo(gid);
         }
         github.normalizeRepoId = normalizeRepoId;
@@ -10683,59 +9327,49 @@ var pxt;
             return parts.filter(p => !!p).join('/');
         }
         github.join = join;
-        function upgradeRules(cfg, id) {
-            var _a;
-            if (!cfg)
+        function upgradeRule(cfg, id) {
+            if (!cfg || !cfg.upgrades)
                 return null;
             const parsed = parseRepoId(id);
             if (!parsed)
                 return null;
-            const repoData = cfg.approvedRepoLib;
-            // lookup base repo for upgrade rules
-            // (since nested repoes share the same version number)
-            return cfg.approvedRepoLib && ((_a = pxt.U.lookup(cfg.approvedRepoLib, parsed.slug.toLowerCase())) === null || _a === void 0 ? void 0 : _a.upgrades);
+            return pxt.U.lookup(cfg.upgrades, parsed.fullName.toLowerCase());
         }
         function upgradedDisablesVariants(cfg, id) {
-            const rules = upgradeRules(cfg, id) || [];
-            if (!rules)
-                return null;
-            for (const upgr of rules) {
-                const m = /^dv:(.*)/.exec(upgr);
-                if (m) {
-                    const disabled = m[1].split(/,/);
-                    if (disabled.some(d => !/^\w+$/.test(d)))
-                        return null;
-                    return disabled;
-                }
+            const upgr = upgradeRule(cfg, id);
+            const m = /^dv:(.*)/.exec(upgr);
+            if (m) {
+                const disabled = m[1].split(/,/);
+                if (disabled.some(d => !/^\w+$/.test(d)))
+                    return null;
+                return disabled;
             }
             return null;
         }
         function upgradedPackageReference(cfg, id) {
-            const rules = upgradeRules(cfg, id);
-            if (!rules)
+            const upgr = upgradeRule(cfg, id);
+            if (!upgr)
                 return null;
-            for (const upgr of rules) {
-                const m = /^min:(.*)/.exec(upgr);
-                const minV = m && pxt.semver.tryParse(m[1]);
-                if (minV) {
-                    const parsed = parseRepoId(id);
-                    const currV = pxt.semver.tryParse(parsed.tag);
-                    if (currV && pxt.semver.cmp(currV, minV) < 0) {
-                        parsed.tag = m[1];
-                        pxt.debug(`upgrading ${id} to ${m[1]}`);
-                        return stringifyRepo(parsed);
-                    }
-                    else {
-                        if (!currV)
-                            pxt.log(`not upgrading ${id} - cannot parse version`);
-                        return null;
-                    }
+            const m = /^min:(.*)/.exec(upgr);
+            const minV = m && pxt.semver.tryParse(m[1]);
+            if (minV) {
+                const parsed = parseRepoId(id);
+                const currV = pxt.semver.tryParse(parsed.tag);
+                if (currV && pxt.semver.cmp(currV, minV) < 0) {
+                    parsed.tag = m[1];
+                    pxt.debug(`upgrading ${id} to ${m[1]}`);
+                    return stringifyRepo(parsed);
                 }
                 else {
-                    // check if the rule looks valid at all
-                    if (!upgradedDisablesVariants(cfg, id))
-                        pxt.log(`invalid upgrade rule: ${id} -> ${upgr}`);
+                    if (!currV)
+                        pxt.log(`not upgrading ${id} - cannot parse version`);
+                    return null;
                 }
+            }
+            else {
+                // check if the rule looks valid at all
+                if (!upgradedDisablesVariants(cfg, id))
+                    pxt.log(`invalid upgrade rule: ${id} -> ${upgr}`);
             }
             return id;
         }
@@ -10935,7 +9569,6 @@ var pxt;
         BuiltInType[BuiltInType["MMap"] = 10] = "MMap";
         BuiltInType[BuiltInType["BoxedString_SkipList"] = 11] = "BoxedString_SkipList";
         BuiltInType[BuiltInType["BoxedString_ASCII"] = 12] = "BoxedString_ASCII";
-        BuiltInType[BuiltInType["ZPin"] = 13] = "ZPin";
         BuiltInType[BuiltInType["User0"] = 16] = "User0";
     })(BuiltInType = pxt.BuiltInType || (pxt.BuiltInType = {}));
 })(pxt || (pxt = {}));
@@ -11066,7 +9699,6 @@ var pxt;
             constructor(io) {
                 var _a;
                 this.io = io;
-                this.initialized = false;
                 this.cmdSeq = pxt.U.randomUint32();
                 this.lock = new pxt.U.PromiseQueue();
                 this.flashing = false;
@@ -11081,7 +9713,6 @@ var pxt;
                 this.jacdacAvailable = false;
                 this.onSerial = (buf, isStderr) => { };
                 this.onCustomEvent = (type, payload) => { };
-                this.onConnectionChanged = () => { };
                 let frames = [];
                 io.onDeviceConnectionChanged = connect => this.disconnectAsync()
                     .then(() => connect && this.reconnectAsync());
@@ -11149,7 +9780,6 @@ var pxt;
                 });
             }
             resetState() {
-                this.initialized = false;
                 this.lock = new pxt.U.PromiseQueue();
                 this.info = null;
                 this.infoRaw = null;
@@ -11171,12 +9801,6 @@ var pxt;
                     else
                         return Promise.resolve(); // ignore
                 return Promise.reject(new Error("invalid custom event type"));
-            }
-            isConnected() {
-                return this.io.isConnected() && this.initialized;
-            }
-            isConnecting() {
-                return this.io.isConnecting() || (this.io.isConnected() && !this.initialized);
             }
             reconnectAsync() {
                 this.resetState();
@@ -11386,10 +10010,8 @@ var pxt;
                     .then(() => { });
             }
             initAsync() {
-                if (this.rawMode) {
-                    this.initialized = true;
+                if (this.rawMode)
                     return Promise.resolve();
-                }
                 return Promise.resolve()
                     .then(() => this.talkAsync(HF2.HF2_CMD_BININFO))
                     .then(binfo => {
@@ -11402,7 +10024,7 @@ var pxt;
                     return this.talkAsync(HF2.HF2_CMD_INFO);
                 })
                     .then(buf => {
-                    this.infoRaw = pxt.Util.fromUTF8Array(buf);
+                    this.infoRaw = pxt.U.fromUTF8(pxt.U.uint8ArrayToString(buf));
                     pxt.debug("Info: " + this.infoRaw);
                     let info = {};
                     ("Header: " + this.infoRaw).replace(/^([\w\-]+):\s*([^\n\r]*)/mg, (f, n, v) => {
@@ -11423,16 +10045,13 @@ var pxt;
                         };
                     log(`Board-ID: ${this.info.BoardID} v${this.info.Parsed.Version} f${this.info.Parsed.Features}`);
                 })
-                    .then(() => this.talkAsync(HF2.HF2_CMD_JDS_CONFIG, new Uint8Array([1]))
-                    .then(() => {
+                    .then(() => this.talkAsync(HF2.HF2_CMD_JDS_CONFIG, new Uint8Array([1])).then(() => {
                     this.jacdacAvailable = true;
                 }, _err => {
                     this.jacdacAvailable = false;
                 }))
                     .then(() => {
                     this.reconnectTries = 0;
-                    this.initialized = true;
-                    this.io.onConnectionChanged();
                 });
             }
         }
@@ -12096,6 +10715,105 @@ _site
         "**/pxt_modules": true
     }
 }`,
+                ".github/workflows/makecode.yml": `name: MakeCode
+
+on: [push]
+
+jobs:
+  build:
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        node-version: [14.x]
+
+    steps:
+      - uses: actions/checkout@v1
+      - name: Use Node.js $\{{ matrix.node-version }}
+        uses: actions/setup-node@v1
+        with:
+          node-version: $\{{ matrix.node-version }}
+      - name: npm install
+        run: |
+          npm install -g pxt
+          pxt target @TARGET@
+      - name: build
+        run: |
+          pxt install
+          pxt build --cloud
+        env:
+          CI: true
+`,
+                ".github/workflows/cfg-check.yml": `name: Check pxt.json
+
+on:
+  push:
+    branches:
+      - 'master'
+      - 'main'
+
+jobs:
+  check-cfg:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [14.x]
+    steps:
+      - uses: actions/checkout@v2
+      - name: Use Node.js $\{{ matrix.node-version }}
+        uses: actions/setup-node@v1
+        with:
+          node-version: $\{{ matrix.node-version }}
+      - name: npm install
+        run: |
+          npm install -g pxt
+          pxt target @TARGET@
+      - name: Checkout current state
+        run: |
+          git checkout -- .
+          git clean -fd
+      - name: Fix files listed in config if necessary
+        run: pxt checkpkgcfg
+      - name: Create Pull Request
+        uses: peter-evans/create-pull-request@v3
+        continue-on-error: true
+        with:
+          title: 'Removing missing files from pxt.json'
+          commit-message: 'Removing missing files from pxt.json'
+          delete-branch: true
+`,
+                ".vscode/tasks.json": `
+// A task runner that calls the MakeCode (PXT) compiler
+{
+    "version": "2.0.0",
+    "tasks": [{
+        "label": "pxt deploy",
+        "type": "shell",
+        "command": "pxt deploy --local",
+        "group": "build",
+        "problemMatcher": [ "$tsc" ]
+    }, {
+        "label": "pxt build",
+        "type": "shell",
+        "command": "pxt build --local",
+        "group": "build",
+        "problemMatcher": [ "$tsc" ]
+    }, {
+        "label": "pxt install",
+        "type": "shell",
+        "command": "pxt install",
+        "group": "build",
+        "problemMatcher": [ "$tsc" ]
+    }, {
+        "label": "pxt clean",
+        "type": "shell",
+        "command": "pxt clean",
+        "group": "test",
+        "problemMatcher": [ "$tsc" ]
+    }]
+}
+`
             };
             // override files from target
             const overrides = targetTemplateFiles();
@@ -12865,19 +11583,6 @@ var pxt;
             return;
         }
         sprite_1.trimTilemapTileset = trimTilemapTileset;
-        function isEmptyTilemap(t) {
-            const tiles = t.tileset.tiles;
-            const tilemap = t.tilemap;
-            const transparency = tiles[0].id;
-            for (let x = 0; x < tilemap.width; x++) {
-                for (let y = 0; y < tilemap.height; y++) {
-                    if (tiles[tilemap.get(x, y)].id !== transparency)
-                        return false;
-                }
-            }
-            return true;
-        }
-        sprite_1.isEmptyTilemap = isEmptyTilemap;
         function computeAverageColor(bitmap, colors) {
             const parsedColors = colors.map(colorStringToRGB);
             const averageColor = [0, 0, 0];
@@ -13368,7 +12073,6 @@ var pxt;
             const parsed = parseColorString(color);
             return [_r(parsed), _g(parsed), _b(parsed)];
         }
-        sprite_1.colorStringToRGB = colorStringToRGB;
         function parseColorString(color) {
             if (color) {
                 if (color.length === 6) {
@@ -13478,208 +12182,6 @@ var pxt;
         })(legacy = sprite.legacy || (sprite.legacy = {}));
     })(sprite = pxt.sprite || (pxt.sprite = {}));
 })(pxt || (pxt = {}));
-var pxt;
-(function (pxt) {
-    var storage;
-    (function (storage) {
-        class MemoryStorage {
-            constructor() {
-                this.items = {};
-            }
-            removeItem(key) {
-                delete this.items[key];
-            }
-            getItem(key) {
-                return this.items[key];
-            }
-            setItem(key, value) {
-                this.items[key] = value;
-            }
-            clear() {
-                this.items = {};
-            }
-        }
-        class LocalStorage {
-            constructor(storageId) {
-                this.storageId = storageId;
-            }
-            targetKey(key) {
-                return this.storageId + '/' + key;
-            }
-            removeItem(key) {
-                window.localStorage.removeItem(this.targetKey(key));
-            }
-            getItem(key) {
-                return window.localStorage[this.targetKey(key)];
-            }
-            setItem(key, value) {
-                window.localStorage[this.targetKey(key)] = value;
-            }
-            clear() {
-                let prefix = this.targetKey('');
-                let keys = [];
-                for (let i = 0; i < window.localStorage.length; ++i) {
-                    let key = window.localStorage.key(i);
-                    if (key.indexOf(prefix) == 0)
-                        keys.push(key);
-                }
-                keys.forEach(key => window.localStorage.removeItem(key));
-            }
-        }
-        function storageId() {
-            if (pxt.appTarget)
-                return pxt.appTarget.id;
-            const cfg = window.pxtConfig;
-            if (cfg)
-                return cfg.targetId;
-            const bndl = window.pxtTargetBundle;
-            if (bndl)
-                return bndl.id;
-            return '';
-        }
-        storage.storageId = storageId;
-        let impl;
-        function init() {
-            if (impl)
-                return;
-            // test if local storage is supported
-            const sid = storageId();
-            let supported = false;
-            // no local storage in sandbox mode
-            if (!pxt.shell.isSandboxMode()) {
-                try {
-                    window.localStorage[sid] = '1';
-                    let v = window.localStorage[sid];
-                    supported = true;
-                }
-                catch (e) { }
-            }
-            if (!supported) {
-                impl = new MemoryStorage();
-                pxt.debug('storage: in memory');
-            }
-            else {
-                impl = new LocalStorage(sid);
-                pxt.debug(`storage: local under ${sid}`);
-            }
-        }
-        function setLocal(key, value) {
-            init();
-            impl.setItem(key, value);
-        }
-        storage.setLocal = setLocal;
-        function getLocal(key) {
-            init();
-            return impl.getItem(key);
-        }
-        storage.getLocal = getLocal;
-        function removeLocal(key) {
-            init();
-            impl.removeItem(key);
-        }
-        storage.removeLocal = removeLocal;
-        function clearLocal() {
-            init();
-            impl.clear();
-        }
-        storage.clearLocal = clearLocal;
-    })(storage = pxt.storage || (pxt.storage = {}));
-})(pxt || (pxt = {}));
-/**
- * Storage that will be shared across localhost frames when developing locally. Uses regular browser storage in production.
- * One side effect: Localhost storage will be shared between different browsers and incognito tabs as well. To disable this
- * behavior, set the `routingEnabled` switch below to `false`.
- */
-(function (pxt) {
-    var storage;
-    (function (storage) {
-        var shared;
-        (function (shared) {
-            /**
-             * Override switch. Setting this to `false` will stop routing calls to the pxt server, using browser storage instead.
-             */
-            const routingEnabled = true;
-            // Specify host and port explicitly so that localhost frames not served on the default port (e.g. skillmap) can access it.
-            const localhostStoreUrl = "http://localhost:3232/api/store/";
-            function useSharedLocalStorage() {
-                return routingEnabled && pxt.BrowserUtils.isLocalHostDev() && !pxt.BrowserUtils.noSharedLocalStorage();
-            }
-            function sharedStorageNamespace() {
-                if (pxt.BrowserUtils.isChromiumEdge()) {
-                    return "chromium-edge";
-                }
-                return pxt.BrowserUtils.browser();
-            }
-            async function getAsync(container, key) {
-                if (useSharedLocalStorage()) {
-                    container += '-' + sharedStorageNamespace();
-                    const resp = await pxt.Util.requestAsync({
-                        url: `${localhostStoreUrl}${encodeURIComponent(container)}/${encodeURIComponent(key)}`,
-                        method: "GET",
-                        allowHttpErrors: true
-                    });
-                    if (resp.json) {
-                        return resp.json;
-                    }
-                    else if (resp.text) {
-                        return resp.text;
-                    }
-                    else {
-                        return undefined;
-                    }
-                }
-                else {
-                    const sval = pxt.storage.getLocal(`${container}:${key}`);
-                    const val = pxt.Util.jsonTryParse(sval);
-                    return val ? val : sval;
-                }
-            }
-            shared.getAsync = getAsync;
-            async function setAsync(container, key, val) {
-                if (typeof val == "undefined") {
-                    await pxt.storage.shared.delAsync(container, key);
-                    return;
-                }
-                let sval = "";
-                if (typeof val === "object")
-                    sval = JSON.stringify(val);
-                else
-                    sval = val.toString();
-                if (useSharedLocalStorage()) {
-                    container += '-' + sharedStorageNamespace();
-                    const data = {
-                        type: (typeof val === "object") ? "json" : "text",
-                        val: sval
-                    };
-                    const sdata = JSON.stringify(data);
-                    await pxt.Util.requestAsync({
-                        url: `${localhostStoreUrl}${encodeURIComponent(container)}/${encodeURIComponent(key)}`,
-                        method: "POST",
-                        data: sdata
-                    });
-                }
-                else {
-                    pxt.storage.setLocal(`${container}:${key}`, sval);
-                }
-            }
-            shared.setAsync = setAsync;
-            async function delAsync(container, key) {
-                if (useSharedLocalStorage()) {
-                    container += '-' + sharedStorageNamespace();
-                    await pxt.Util.requestAsync({
-                        url: `${localhostStoreUrl}${encodeURIComponent(container)}/${encodeURIComponent(key)}`,
-                        method: "DELETE",
-                        allowHttpErrors: true
-                    });
-                }
-                else {
-                    pxt.storage.removeLocal(`${container}:${key}`);
-                }
-            }
-            shared.delAsync = delAsync;
-        })(shared = storage.shared || (storage.shared = {}));
-    })(storage = pxt.storage || (pxt.storage = {}));
-})(pxt || (pxt = {}));
 /// <reference path="../localtypings/pxtpackage.d.ts"/>
 /// <reference path="../localtypings/pxtparts.d.ts"/>
 /// <reference path="../localtypings/pxtarget.d.ts"/>
@@ -13742,20 +12244,22 @@ var pxt;
                 && json.dependencies && Object.keys(json.dependencies).every(k => typeof json.dependencies[k] === "string")
                 && json;
         }
-        static async getConfigAsync(pkgTargetVersion, id, fullVers) {
-            if (pxt.github.isGithubId(fullVers)) {
-                const repoInfo = pxt.github.parseRepoId(fullVers);
-                const packagesConfig = await pxt.packagesConfigAsync();
-                const gitRepo = await pxt.github.repoAsync(repoInfo.fullName, packagesConfig); // Make sure repo exists and is whitelisted
-                return gitRepo ? await pxt.github.pkgConfigAsync(repoInfo.fullName, repoInfo.tag, packagesConfig) : null;
-            }
-            else {
-                // If it's not from GH, assume it's a bundled package
-                // TODO: Add logic for shared packages if we enable that
-                const updatedRef = pxt.patching.upgradePackageReference(pkgTargetVersion, id, fullVers);
-                const bundledPkg = pxt.appTarget.bundledpkgs[updatedRef];
-                return JSON.parse(bundledPkg[pxt.CONFIG_NAME]);
-            }
+        static getConfigAsync(pkgTargetVersion, id, fullVers) {
+            return Promise.resolve().then(() => {
+                if (pxt.github.isGithubId(fullVers)) {
+                    const repoInfo = pxt.github.parseRepoId(fullVers);
+                    return pxt.packagesConfigAsync()
+                        .then(config => pxt.github.repoAsync(repoInfo.fullName, config)) // Make sure repo exists and is whitelisted
+                        .then(gitRepo => gitRepo ? pxt.github.pkgConfigAsync(repoInfo.fullName, repoInfo.tag) : null);
+                }
+                else {
+                    // If it's not from GH, assume it's a bundled package
+                    // TODO: Add logic for shared packages if we enable that
+                    const updatedRef = pxt.patching.upgradePackageReference(pkgTargetVersion, id, fullVers);
+                    const bundledPkg = pxt.appTarget.bundledpkgs[updatedRef];
+                    return JSON.parse(bundledPkg[pxt.CONFIG_NAME]);
+                }
+            });
         }
         static corePackages() {
             const pkgs = pxt.appTarget.bundledpkgs;
@@ -13849,14 +12353,14 @@ var pxt;
                 // language resolution logic here
                 // note that the preferredEditor field will be set automatically on the first save
                 // 1. no main.blocks in project, open javascript
-                const hasMainBlocks = this.getFiles().indexOf(pxt.MAIN_BLOCKS) >= 0;
+                const hasMainBlocks = this.getFiles().indexOf("main.blocks") >= 0;
                 if (!hasMainBlocks)
                     return pxt.JAVASCRIPT_PROJECT_NAME;
                 // 2. if main.blocks is empty and main.ts is non-empty
                 //    open typescript
                 // https://github.com/microsoft/pxt/blob/master/webapp/src/app.tsx#L1032
-                const mainBlocks = this.readFile(pxt.MAIN_BLOCKS);
-                const mainTs = this.readFile(pxt.MAIN_TS);
+                const mainBlocks = this.readFile("main.blocks");
+                const mainTs = this.readFile("main.ts");
                 if (!mainBlocks && mainTs)
                     return pxt.JAVASCRIPT_PROJECT_NAME;
                 // 3. default ot blocks
@@ -13949,7 +12453,7 @@ var pxt;
                 && pxt.semver.majorCmp(this.config.targetVersions.target, pxt.appTarget.versions.target) > 0)
                 pxt.U.userError(lf("{0} requires target version {1} (you are running {2})", this.config.name, this.config.targetVersions.target, pxt.appTarget.versions.target));
         }
-        isPackageInUse(pkgId, ts = this.readFile(pxt.MAIN_TS)) {
+        isPackageInUse(pkgId, ts = this.readFile("main.ts")) {
             // Build the RegExp that will determine whether the dependency is in use. Try to use upgrade rules,
             // otherwise fallback to the package's name
             let regex = null;
@@ -14074,7 +12578,7 @@ var pxt;
                                 // if newversion does not have tag, it's ok
                                 // note: we are upgrade major versions as well
                                 || (ghNew.tag && pxt.semver.strcmp(ghCurrent.tag, ghNew.tag) < 0)) {
-                                const conflict = new pxt.cpp.PkgConflictError(lf("version mismatch for extension {0} (added: {1}, adding: {2})", depPkg.id, depPkg._verspec, version));
+                                const conflict = new pxt.cpp.PkgConflictError(lf("version mismatch for extension {0} (installed: {1}, installing: {2})", depPkg.id, depPkg._verspec, version));
                                 conflict.pkg0 = depPkg;
                                 conflict.isVersionConflict = true;
                                 conflicts.push(conflict);
@@ -14107,7 +12611,7 @@ var pxt;
                 conflicts.forEach((c) => {
                     additionalConflicts.push.apply(additionalConflicts, allAncestors(c.pkg0).map((anc) => {
                         const confl = new pxt.cpp.PkgConflictError(c.isVersionConflict ?
-                            lf("a dependency of {0} has a version mismatch with extension {1} (added: {1}, adding: {2})", anc.id, pkgCfg.name, c.pkg0._verspec, version) :
+                            lf("a dependency of {0} has a version mismatch with extension {1} (installed: {1}, installing: {2})", anc.id, pkgCfg.name, c.pkg0._verspec, version) :
                             lf("conflict on yotta setting {0} between extensions {1} and {2}", c.settingName, pkgCfg.name, c.pkg0.id));
                         confl.pkg0 = anc;
                         return confl;
@@ -14292,22 +12796,15 @@ var pxt;
                         // this may be an issue if the user does not create releases
                         // and pulls from master
                         const modtag = (modid === null || modid === void 0 ? void 0 : modid.tag) || ((_a = mod.config) === null || _a === void 0 ? void 0 : _a.version);
-                        const vertag = verid.tag;
-                        // if there is no tag on the current dependency,
-                        // assume same as existing module version if any
-                        if (modtag && !vertag) {
-                            pxt.debug(`unversioned ${ver}, using ${modtag}`);
-                            return;
-                        }
                         const c = pxt.semver.strcmp(modtag, verid.tag);
                         if (c == 0) {
                             // turns out to be the same versions
                             pxt.debug(`resolved version are ${modtag}`);
                             return;
                         }
-                        else if (c > 0) {
-                            // already loaded version of dependencies (modtag) is greater
-                            // than current version (ver), use it instead
+                        else if (c < 0) {
+                            // already loaded version of dependencies is greater
+                            // than current version, use it instead
                             pxt.debug(`auto-upgraded ${ver} to ${modtag}`);
                             return;
                         }
@@ -14333,28 +12830,6 @@ var pxt;
                     pxt.debug(`dep: load ${from.id}.${id}${isCpp ? "++" : ""}: ${ver}`);
                     if (id == "hw" && pxt.hwVariant)
                         id = "hw---" + pxt.hwVariant;
-                    // for github references, make sure the version is compatible with previously
-                    // loaded references, regardless of the id
-                    const ghver = pxt.github.parseRepoId(ver);
-                    if (ghver === null || ghver === void 0 ? void 0 : ghver.slug) {
-                        // let's start by resolving the maximum version
-                        // number of the parent repo already loaded
-                        const repoVersions = Object.values(from.parent.deps)
-                            .map(p => pxt.github.parseRepoId(p._verspec))
-                            .filter(v => (v === null || v === void 0 ? void 0 : v.slug) === ghver.slug)
-                            .map(v => v.tag);
-                        const repoVersion = repoVersions
-                            .reduce((v1, v2) => pxt.semver.strcmp(v1, v2) > 0 ? v1 : v2, "0.0.0");
-                        pxt.debug(`dep: common repo ${ghver.slug} version found ${repoVersion}`);
-                        if (pxt.semver.strcmp(repoVersion, "0.0.0") > 0) {
-                            // now let's check if we have a higher version to use
-                            if (!ghver.tag || pxt.semver.strcmp(repoVersion, ghver.tag) > 0) {
-                                pxt.debug(`dep: upgrade from ${ghver.tag} to ${repoVersion}`);
-                                ghver.tag = repoVersion;
-                                ver = pxt.github.stringifyRepo(ghver, true);
-                            }
-                        }
-                    }
                     let mod = from.resolveDep(id);
                     if (mod) {
                         // check if the current dependecy matches the ones
@@ -14398,7 +12873,7 @@ var pxt;
                     pxt.appTarget.runtime.screenSize = pxt.U.clone(this.config.screenSize);
                 if (this.level === 0) {
                     // Check for missing packages. We need to add them 1 by 1 in case they conflict with eachother.
-                    const mainTs = this.readFile(pxt.MAIN_TS);
+                    const mainTs = this.readFile("main.ts");
                     if (!mainTs)
                         return Promise.resolve(null);
                     const missingPackages = this.getMissingPackages(this.config, mainTs);
@@ -14752,8 +13227,6 @@ var pxt;
                     opts.otherMultiVariants.push(etarget);
                 }
                 else {
-                    etarget.target.isNative = opts.target.isNative;
-                    opts.target = etarget.target;
                     ext = einfo;
                     opts.otherMultiVariants = [];
                 }
@@ -14965,11 +13438,11 @@ var pxt;
          * The DAP wrapper is active and the device is connected
          */
         function isConnected() {
-            return !!(wrapper === null || wrapper === void 0 ? void 0 : wrapper.isConnected());
+            return !!wrapper && wrapper.io.isConnected();
         }
         packetio.isConnected = isConnected;
         function isConnecting() {
-            return !!(wrapper === null || wrapper === void 0 ? void 0 : wrapper.isConnecting());
+            return !!wrapper && wrapper.io.isConnecting();
         }
         packetio.isConnecting = isConnecting;
         function icon() {
@@ -15229,11 +13702,6 @@ var pxt;
             return aa.major - bb.major;
         }
         semver.majorCmp = majorCmp;
-        /**
-         * Compares two semver version strings and returns -1 if a < b, 1 if a > b and 0
-         * if versions are equivalent. If a and b are invalid versions, classic strcmp is called.
-         * If a (or b) is an invalid version, it is considered greater than any version (strmp(undefined, "0.0.0") = 1)
-         */
         function strcmp(a, b) {
             let aa = tryParse(a);
             let bb = tryParse(b);
@@ -15336,7 +13804,6 @@ var ts;
         pxtc.BINARY_ELF = "binary.elf";
         pxtc.BINARY_PXT64 = "binary.pxt64";
         pxtc.BINARY_ESP = "binary.bin";
-        pxtc.BINARY_SRCMAP = "binary.srcmap";
         pxtc.NATIVE_TYPE_THUMB = "thumb";
         pxtc.NATIVE_TYPE_VM = "vm";
         function BuildSourceMapHelpers(sourceMap, tsFile, pyFile) {
@@ -15425,18 +13892,20 @@ var ts;
         function computeUsedParts(resp, filter) {
             if (!resp.usedSymbols || !pxt.appTarget.simulator || !pxt.appTarget.simulator.parts)
                 return [];
-            const parseParts = (partsRaw, ps) => {
-                if (partsRaw) {
-                    const partsSplit = partsRaw.split(/[ ,]+/g);
-                    ps.push(...partsSplit.filter(p => !!p && ps.indexOf(p) < 0));
-                }
-            };
             let parts = [];
-            let hiddenParts = [];
             Object.keys(resp.usedSymbols).forEach(symbol => {
-                const info = resp.usedSymbols[symbol];
-                parseParts(info === null || info === void 0 ? void 0 : info.attributes.parts, parts);
-                parseParts(info === null || info === void 0 ? void 0 : info.attributes.hiddenParts, hiddenParts);
+                let info = resp.usedSymbols[symbol];
+                if (info && info.attributes.parts) {
+                    let partsRaw = info.attributes.parts;
+                    if (partsRaw) {
+                        let partsSplit = partsRaw.split(/[ ,]+/);
+                        partsSplit.forEach(p => {
+                            if (0 < p.length && parts.indexOf(p) < 0) {
+                                parts.push(p);
+                            }
+                        });
+                    }
+                }
             });
             if (filter) {
                 const builtinParts = pxt.appTarget.simulator.boardDefinition.onboardComponents;
@@ -15449,8 +13918,6 @@ var ts;
                     }
                 }
             }
-            // apply hidden parts filter
-            parts = parts.filter(p => hiddenParts.indexOf(p) < 0);
             //sort parts (so breadboarding layout is stable w.r.t. code ordering)
             parts.sort();
             parts = parts.reverse(); //not strictly necessary, but it's a little
@@ -15709,12 +14176,7 @@ var ts;
                 const left = param.substr(0, dotIdx);
                 let right = param.substr(dotIdx + 1);
                 right = pxtc.U.snakify(right).toUpperCase();
-                if (left) {
-                    return `${left}.${right}`;
-                }
-                else {
-                    return right;
-                }
+                return `${left}.${right}`;
             }
             return param;
         }
@@ -15730,15 +14192,10 @@ var ts;
             const loc = await mainPkg.localizationStringsAsync(lang);
             if (pxtc.apiLocalizationStrings)
                 pxtc.Util.jsonMergeFrom(loc, pxtc.apiLocalizationStrings);
-            const toLocalize = pxtc.Util.values(apis.byQName).filter(fn => fn.attributes._translatedLanguageCode !== lang);
-            await pxtc.Util.promiseMapAll(toLocalize, async (fn) => {
+            await pxtc.Util.promiseMapAll(pxtc.Util.values(apis.byQName), async (fn) => {
                 var _a, _b, _c;
                 const altLocSrc = fn.attributes.useLoc || fn.attributes.blockAliasFor;
                 const altLocSrcFn = altLocSrc && apis.byQName[altLocSrc];
-                if (fn.attributes._untranslatedJsDoc)
-                    fn.attributes.jsDoc = fn.attributes._untranslatedJsDoc;
-                if (fn.attributes._untranslatedBlock)
-                    fn.attributes.jsDoc = fn.attributes._untranslatedBlock;
                 const lookupLoc = (locSuff, attrKey) => {
                     var _a, _b;
                     return loc[fn.qName + locSuff] || ((_a = fn.attributes.locs) === null || _a === void 0 ? void 0 : _a[attrKey])
@@ -15746,9 +14203,7 @@ var ts;
                 };
                 const locJsDoc = lookupLoc("", attrJsLocsKey);
                 if (locJsDoc) {
-                    if (!fn.attributes._untranslatedJsDoc) {
-                        fn.attributes._untranslatedJsDoc = fn.attributes.jsDoc;
-                    }
+                    fn.attributes._untranslatedJsDoc = fn.attributes.jsDoc;
                     fn.attributes.jsDoc = locJsDoc;
                 }
                 (_a = fn.parameters) === null || _a === void 0 ? void 0 : _a.forEach(pi => {
@@ -15793,9 +14248,7 @@ var ts;
                             error: err,
                         });
                     });
-                    if (!fn.attributes._untranslatedBlock) {
-                        fn.attributes._untranslatedBlock = oldBlock;
-                    }
+                    fn.attributes._untranslatedBlock = oldBlock;
                     if (oldBlock != fn.attributes.block) {
                         updateBlockDef(fn.attributes);
                         const locps = pxt.blocks.compileInfo(fn);
@@ -15813,7 +14266,6 @@ var ts;
                 else {
                     updateBlockDef(fn.attributes);
                 }
-                fn.attributes._translatedLanguageCode = lang;
             });
             return cleanLocalizations(apis);
         }
@@ -15865,7 +14317,7 @@ var ts;
             return r;
         }
         pxtc.emptyExtInfo = emptyExtInfo;
-        const numberAttributes = ["weight", "imageLiteral", "topblockWeight", "inlineInputModeLimit"];
+        const numberAttributes = ["weight", "imageLiteral", "topblockWeight"];
         const booleanAttributes = [
             "advanced",
             "handlerStatement",
@@ -15880,8 +14332,7 @@ var ts;
             "topblock",
             "callInDebugger",
             "duplicateShadowOnDrag",
-            "argsNullable",
-            "compileHiddenArguments"
+            "argsNullable"
         ];
         function parseCommentString(cmt) {
             let res = {
@@ -16388,7 +14839,7 @@ var ts;
                     if (len >= 0) {
                         fnbuf = fnbuf.slice(0, len);
                     }
-                    filename = pxtc.U.fromUTF8Array(fnbuf);
+                    filename = pxtc.U.fromUTF8(pxtc.U.uint8ArrayToString(fnbuf));
                     fileSize = wordAt(28);
                 }
                 if (flags & UF2.UF2_FLAG_FAMILY_ID_PRESENT) {
@@ -16598,7 +15049,7 @@ var ts;
                         for (let i = 32; i < 32 + 256; ++i)
                             currBlock[i] = 0xff;
                         if (f.filename) {
-                            pxtc.U.memcpy(currBlock, 32 + 256, pxtc.U.toUTF8Array(f.filename));
+                            pxtc.U.memcpy(currBlock, 32 + 256, pxtc.U.stringToUint8Array(pxtc.U.toUTF8(f.filename)));
                         }
                         f.blocks.push(currBlock);
                         f.ptrs.push(needAddr);
@@ -16635,124 +15086,6 @@ var ts;
         })(UF2 = pxtc.UF2 || (pxtc.UF2 = {}));
     })(pxtc = ts.pxtc || (ts.pxtc = {}));
 })(ts || (ts = {}));
-(function (ts) {
-    var pxtc;
-    (function (pxtc) {
-        var service;
-        (function (service) {
-            let ExtensionType;
-            (function (ExtensionType) {
-                ExtensionType[ExtensionType["Bundled"] = 0] = "Bundled";
-                ExtensionType[ExtensionType["Github"] = 1] = "Github";
-            })(ExtensionType = service.ExtensionType || (service.ExtensionType = {}));
-        })(service = pxtc.service || (pxtc.service = {}));
-    })(pxtc = ts.pxtc || (ts.pxtc = {}));
-})(ts || (ts = {}));
-var pxt;
-(function (pxt) {
-    var shell;
-    (function (shell) {
-        let EditorLayoutType;
-        (function (EditorLayoutType) {
-            EditorLayoutType[EditorLayoutType["IDE"] = 0] = "IDE";
-            EditorLayoutType[EditorLayoutType["Sandbox"] = 1] = "Sandbox";
-            EditorLayoutType[EditorLayoutType["Widget"] = 2] = "Widget";
-            EditorLayoutType[EditorLayoutType["Controller"] = 3] = "Controller";
-        })(EditorLayoutType = shell.EditorLayoutType || (shell.EditorLayoutType = {}));
-        let layoutType;
-        let editorReadonly = false;
-        let noDefaultProject = false;
-        function init() {
-            if (layoutType !== undefined)
-                return;
-            if (!pxt.BrowserUtils.hasWindow()) {
-                layoutType = EditorLayoutType.Sandbox;
-            }
-            else {
-                const sandbox = /sandbox=1|#sandbox|#sandboxproject/i.test(window.location.href)
-                    // in iframe
-                    || pxt.BrowserUtils.isIFrame();
-                const nosandbox = /nosandbox=1/i.test(window.location.href);
-                const controller = /controller=1/i.test(window.location.href) && pxt.BrowserUtils.isIFrame();
-                const readonly = /readonly=1/i.test(window.location.href);
-                const layout = /editorlayout=(widget|sandbox|ide)/i.exec(window.location.href);
-                const noproject = /noproject=1/i.test(window.location.href);
-                layoutType = EditorLayoutType.IDE;
-                if (nosandbox)
-                    layoutType = EditorLayoutType.Widget;
-                else if (controller)
-                    layoutType = EditorLayoutType.Controller;
-                else if (sandbox)
-                    layoutType = EditorLayoutType.Sandbox;
-                if (controller && readonly)
-                    editorReadonly = true;
-                if (controller && noproject)
-                    noDefaultProject = true;
-                if (layout) {
-                    switch (layout[1].toLowerCase()) {
-                        case "widget":
-                            layoutType = EditorLayoutType.Widget;
-                            break;
-                        case "sandbox":
-                            layoutType = EditorLayoutType.Sandbox;
-                            break;
-                        case "ide":
-                            layoutType = EditorLayoutType.IDE;
-                            break;
-                    }
-                }
-            }
-            pxt.debug(`shell: layout type ${EditorLayoutType[layoutType]}, readonly ${isReadOnly()}`);
-        }
-        function layoutTypeClass() {
-            init();
-            return pxt.shell.EditorLayoutType[layoutType].toLowerCase();
-        }
-        shell.layoutTypeClass = layoutTypeClass;
-        function isSandboxMode() {
-            init();
-            return layoutType == EditorLayoutType.Sandbox;
-        }
-        shell.isSandboxMode = isSandboxMode;
-        function isReadOnly() {
-            return (!pxt.BrowserUtils.hasWindow() || (isSandboxMode()
-                && !/[?&]edit=1/i.test(window.location.href)) ||
-                (isControllerMode() && editorReadonly));
-        }
-        shell.isReadOnly = isReadOnly;
-        function isNoProject() {
-            return noDefaultProject;
-        }
-        shell.isNoProject = isNoProject;
-        function isControllerMode() {
-            init();
-            return layoutType == EditorLayoutType.Controller;
-        }
-        shell.isControllerMode = isControllerMode;
-        function isPyLangPref() {
-            return pxt.storage.getLocal("editorlangpref") == "py";
-        }
-        shell.isPyLangPref = isPyLangPref;
-        function getEditorLanguagePref() {
-            return pxt.storage.getLocal("editorlangpref");
-        }
-        shell.getEditorLanguagePref = getEditorLanguagePref;
-        function setEditorLanguagePref(lang) {
-            if (lang.match(/prj$/))
-                lang = lang.replace(/prj$/, "");
-            pxt.storage.setLocal("editorlangpref", lang);
-        }
-        shell.setEditorLanguagePref = setEditorLanguagePref;
-        function getToolboxAnimation() {
-            return pxt.storage.getLocal("toolboxanimation");
-        }
-        shell.getToolboxAnimation = getToolboxAnimation;
-        function setToolboxAnimation() {
-            pxt.storage.setLocal("toolboxanimation", "1");
-        }
-        shell.setToolboxAnimation = setToolboxAnimation;
-    })(shell = pxt.shell || (pxt.shell = {}));
-})(pxt || (pxt = {}));
 var pxt;
 (function (pxt) {
     var skillmap;
@@ -16771,20 +15104,9 @@ var pxt;
             initAsync() {
                 return this.db.openAsync();
             }
-            getAllProjectsAsync() {
-                return this.db.getAllAsync(IndexedDBWorkspace.projectTable)
-                    .then(entries => entries.map(e => e.project).filter(e => !e.deleted));
-            }
-            deleteProjectAsync(headerId) {
-                return this.getProjectAsync(headerId)
-                    .then(project => {
-                    project.deleted = true;
-                    this.saveProjectAsync(project);
-                });
-            }
             getProjectAsync(headerId) {
                 return this.db.getAsync(IndexedDBWorkspace.projectTable, headerId)
-                    .then(entry => { var _a; return (_a = entry) === null || _a === void 0 ? void 0 : _a.project; });
+                    .then(entry => entry.project);
             }
             saveProjectAsync(project) {
                 return this.db.setAsync(IndexedDBWorkspace.projectTable, {
@@ -16811,222 +15133,6 @@ var pxt;
         IndexedDBWorkspace.userKey = "id";
         skillmap.IndexedDBWorkspace = IndexedDBWorkspace;
     })(skillmap = pxt.skillmap || (pxt.skillmap = {}));
-})(pxt || (pxt = {}));
-var pxt;
-(function (pxt) {
-    var assets;
-    (function (assets) {
-        assets.MAX_FREQUENCY = 5000;
-        assets.MAX_VOLUME = 255;
-        function renderSoundPath(sound, width, height) {
-            let { startFrequency, endFrequency, startVolume, endVolume, wave, interpolation } = sound;
-            startFrequency = Math.max(Math.min(startFrequency, assets.MAX_FREQUENCY), 1);
-            endFrequency = Math.max(Math.min(endFrequency, assets.MAX_FREQUENCY), 1);
-            startVolume = Math.max(Math.min(startVolume, assets.MAX_VOLUME), 0);
-            endVolume = Math.max(Math.min(endVolume, assets.MAX_VOLUME), 0);
-            // To make the graph appear consistent with the implementation, use a seeded random for the noise waveform.
-            // The numbers are still nonsense but at least this reflects that it's deterministic.
-            const random = new SeededRandom(startFrequency + endFrequency + 1);
-            let getFrequencyAt;
-            switch (interpolation) {
-                case "linear":
-                    getFrequencyAt = x => startFrequency + x * (endFrequency - startFrequency) / width;
-                    break;
-                case "curve":
-                    getFrequencyAt = x => startFrequency + (endFrequency - startFrequency) * Math.sin(x / width * (Math.PI / 2));
-                    break;
-                case "logarithmic":
-                    getFrequencyAt = x => startFrequency + Math.log10(1 + 9 * (x / width)) * (endFrequency - startFrequency);
-                    break;
-            }
-            if (wave === "noise") {
-                getFrequencyAt = () => random.randomRange(500, 5000);
-            }
-            const getVolumeAt = (x) => Math.max(Math.min(((endVolume - startVolume) / width) * x + startVolume, assets.MAX_VOLUME), 0);
-            const minWaveWidth = 10;
-            const maxWaveWidth = width / 2;
-            const volumeToAmplitude = (volume) => (volume / assets.MAX_VOLUME) * (height - 2) / 2;
-            const frequencyToWidth = (frequency) => (1 - frequency / assets.MAX_FREQUENCY) * (maxWaveWidth - minWaveWidth) + minWaveWidth;
-            const parts = [`M ${2} ${height / 2}`];
-            let currentX = 0;
-            while (currentX < width) {
-                parts.push(renderHalfWavePart(volumeToAmplitude(getVolumeAt(currentX)), frequencyToWidth(getFrequencyAt(currentX)) / 2, wave, false, random));
-                currentX += frequencyToWidth(getFrequencyAt(currentX)) / 2;
-                parts.push(renderHalfWavePart(volumeToAmplitude(getVolumeAt(currentX)), frequencyToWidth(getFrequencyAt(currentX)) / 2, wave, true, random));
-                currentX += frequencyToWidth(getFrequencyAt(currentX)) / 2;
-            }
-            return parts.join(" ");
-        }
-        assets.renderSoundPath = renderSoundPath;
-        function renderWaveSnapshot(frequency, volume, wave, width, height, timeBase) {
-            // To make the graph appear consistent with the implementation, use a seeded random for the noise waveform.
-            // The numbers are still nonsense but at least this reflects that it's deterministic.
-            const random = new SeededRandom(frequency);
-            if (wave === "noise")
-                frequency = random.randomRange(500, 5000);
-            frequency = Math.max(Math.min(frequency, assets.MAX_FREQUENCY), 1);
-            const amplitude = (volume / assets.MAX_VOLUME) * (height - 2) / 2;
-            const waveHalfWidth = (width / (frequency * timeBase / 1000)) / 2;
-            let numSegments = Math.ceil(width / (waveHalfWidth * 2));
-            if (numSegments % 2 === 1)
-                numSegments++;
-            // Center the wave because it makes an animation look better. The overflow will be clipped
-            // by the outer svg
-            const parts = [`M ${(width / 2) - (numSegments * waveHalfWidth)} ${height / 2}`];
-            let currentX = 0;
-            for (let i = 0; i < numSegments; i++) {
-                parts.push(renderHalfWavePart(amplitude, waveHalfWidth, wave, false, random));
-                currentX += waveHalfWidth;
-                parts.push(renderHalfWavePart(amplitude, waveHalfWidth, wave, true, random));
-                currentX += waveHalfWidth;
-            }
-            return parts.join(" ");
-        }
-        assets.renderWaveSnapshot = renderWaveSnapshot;
-        class SeededRandom {
-            constructor(seed) {
-                this.seed = seed;
-                this.lfsr = seed;
-            }
-            next() {
-                const n = this.lfsr = (this.lfsr >> 1) ^ ((-(this.lfsr & 1)) & 0xb400);
-                return n / 0xffff;
-            }
-            randomRange(min, max) {
-                return min + (max - min) * this.next();
-            }
-        }
-        function renderHalfWavePart(amplitude, width, wave, flip, random) {
-            switch (wave) {
-                case "triangle":
-                    return `l ${width / 2} ${flip ? amplitude : -amplitude} l ${width / 2} ${flip ? -amplitude : amplitude}`;
-                case "square":
-                    return `v ${flip ? amplitude : -amplitude} h ${width} v ${flip ? -amplitude : amplitude}`;
-                case "sawtooth":
-                    if (flip) {
-                        return `l ${width} ${amplitude} v ${-amplitude}`;
-                    }
-                    else {
-                        return `v ${-amplitude} l ${width} ${amplitude}`;
-                    }
-                case "sine":
-                    return `q ${width / 2} ${(flip ? amplitude : -amplitude) * 1.9} ${width} 0`;
-                case "noise":
-                    const outParts = [];
-                    const points = [];
-                    const slice = Math.min(4, width / 4);
-                    let positive = flip;
-                    for (let x = 0; x < width; x += slice) {
-                        points.push(random.randomRange(0, amplitude) * (positive ? 1 : -1));
-                        positive = !positive;
-                    }
-                    points[0] = flip ? amplitude : -amplitude;
-                    points[points.length - 1] = 0;
-                    let offset = 0;
-                    let x = 0;
-                    for (const point of points) {
-                        let dx = Math.min(slice, width - x);
-                        outParts.push(`v ${point - offset} h ${dx}`);
-                        offset = point;
-                        x += dx;
-                        if (x >= width)
-                            break;
-                    }
-                    return outParts.join(" ");
-            }
-        }
-        function soundToInstructionBuffer(sound, fxSteps, fxRange) {
-            const { startFrequency, endFrequency, startVolume, endVolume, interpolation, duration } = sound;
-            const steps = [];
-            // Optimize the simple case
-            if (sound.interpolation === "linear" && sound.effect === "none") {
-                steps.push({
-                    frequency: startFrequency,
-                    volume: (startVolume / assets.MAX_VOLUME) * 1024,
-                });
-                steps.push({
-                    frequency: endFrequency,
-                    volume: (endVolume / assets.MAX_VOLUME) * 1024,
-                });
-            }
-            else {
-                fxSteps = Math.min(fxSteps, Math.floor(duration / 5));
-                const getVolumeAt = (t) => ((startVolume + t * (endVolume - startVolume) / duration) / assets.MAX_VOLUME) * 1024;
-                let getFrequencyAt;
-                switch (interpolation) {
-                    case "linear":
-                        getFrequencyAt = t => startFrequency + t * (endFrequency - startFrequency) / duration;
-                        break;
-                    case "curve":
-                        getFrequencyAt = t => startFrequency + (endFrequency - startFrequency) * Math.sin(t / duration * (Math.PI / 2));
-                        break;
-                    case "logarithmic":
-                        getFrequencyAt = t => startFrequency + Math.log10(1 + 9 * (t / duration)) * (endFrequency - startFrequency);
-                        break;
-                }
-                const timeSlice = duration / fxSteps;
-                for (let i = 0; i < fxSteps; i++) {
-                    const newStep = {
-                        frequency: Math.max(getFrequencyAt(i * timeSlice), 1),
-                        volume: getVolumeAt(i * timeSlice)
-                    };
-                    if (sound.effect === "tremolo") {
-                        if (i % 2 === 0) {
-                            newStep.volume = Math.max(newStep.volume - fxRange * 500, 0);
-                        }
-                        else {
-                            newStep.volume = Math.min(newStep.volume + fxRange * 500, 1023);
-                        }
-                    }
-                    else if (sound.effect === "vibrato") {
-                        if (i % 2 === 0) {
-                            newStep.frequency = Math.max(newStep.frequency - fxRange * 100, 1);
-                        }
-                        else {
-                            newStep.frequency = newStep.frequency + fxRange * 100;
-                        }
-                    }
-                    else if (sound.effect === "warble") {
-                        if (i % 2 === 0) {
-                            newStep.frequency = Math.max(newStep.frequency - fxRange * 1000, 1);
-                        }
-                        else {
-                            newStep.frequency = newStep.frequency + fxRange * 1000;
-                        }
-                    }
-                    steps.push(newStep);
-                }
-            }
-            const out = new Uint8Array(12 * (steps.length - 1));
-            const stepDuration = Math.floor(duration / (steps.length - 1));
-            for (let i = 0; i < steps.length - 1; i++) {
-                const offset = i * 12;
-                out[offset] = waveToValue(sound.wave);
-                set16BitNumber(out, offset + 2, steps[i].frequency);
-                set16BitNumber(out, offset + 4, stepDuration);
-                set16BitNumber(out, offset + 6, steps[i].volume);
-                set16BitNumber(out, offset + 8, steps[i + 1].volume);
-                set16BitNumber(out, offset + 10, steps[i + 1].frequency);
-            }
-            return out;
-        }
-        assets.soundToInstructionBuffer = soundToInstructionBuffer;
-        function waveToValue(wave) {
-            switch (wave) {
-                case "square": return 15;
-                case "sine": return 3;
-                case "triangle": return 1;
-                case "noise": return 18;
-                case "sawtooth": return 2;
-            }
-        }
-        function set16BitNumber(buf, offset, value) {
-            const temp = new Uint8Array(2);
-            new Uint16Array(temp.buffer)[0] = value | 0;
-            buf[offset] = temp[0];
-            buf[offset + 1] = temp[1];
-        }
-    })(assets = pxt.assets || (pxt.assets = {}));
 })(pxt || (pxt = {}));
 // See https://github.com/microsoft/TouchDevelop-backend/blob/master/docs/streams.md
 var pxt;
@@ -17434,10 +15540,6 @@ var pxt;
             path(cb) {
                 cb(this.d);
                 return this.update();
-            }
-            setD(d) {
-                this.setAttribute("d", d);
-                return this;
             }
         }
         svgUtil.Path = Path;
@@ -17925,7 +16027,6 @@ var pxt;
             this.needsRebuild = true;
             this.nextID = 0;
             this.nextInternalID = 0;
-            this.changeListeners = [];
             this.committedState = {
                 revision: 0,
                 tilemaps: new AssetCollection(),
@@ -17954,7 +16055,7 @@ var pxt;
             return this.nextInternalID++;
         }
         createNewImage(width = 16, height = 16) {
-            const id = this.generateNewID("image" /* Image */);
+            const id = this.generateNewID("image" /* Image */, pxt.sprite.IMAGE_PREFIX, pxt.sprite.IMAGES_NAMESPACE);
             const bitmap = new pxt.sprite.Bitmap(width, height).data();
             const newImage = {
                 internalID: this.getNewInternalId(),
@@ -17967,7 +16068,7 @@ var pxt;
             return this.state.images.add(newImage);
         }
         createNewAnimation(width = 16, height = 16) {
-            const id = this.generateNewID("animation" /* Animation */);
+            const id = this.generateNewID("animation" /* Animation */, pxt.sprite.ANIMATION_PREFIX, pxt.sprite.ANIMATION_NAMESPACE);
             const bitmap = new pxt.sprite.Bitmap(width, height).data();
             const newAnimation = {
                 internalID: this.getNewInternalId(),
@@ -17980,7 +16081,7 @@ var pxt;
             return this.state.animations.add(newAnimation);
         }
         createNewAnimationFromData(frames, interval = 500, displayName) {
-            const id = this.generateNewID("animation" /* Animation */);
+            const id = this.generateNewID("animation" /* Animation */, pxt.sprite.ANIMATION_PREFIX, pxt.sprite.ANIMATION_NAMESPACE);
             const newAnimation = {
                 internalID: this.getNewInternalId(),
                 id,
@@ -18018,7 +16119,7 @@ var pxt;
         createNewTile(data, id, displayName) {
             this.onChange();
             if (!id || this.isNameTaken("tile" /* Tile */, id)) {
-                id = this.generateNewID("tile" /* Tile */);
+                id = this.generateNewID("tile" /* Tile */, pxt.sprite.TILE_PREFIX, pxt.sprite.TILE_NAMESPACE);
             }
             const newTile = {
                 internalID: this.getNewInternalId(),
@@ -18037,7 +16138,7 @@ var pxt;
             this.onChange();
             const newImage = {
                 internalID: this.getNewInternalId(),
-                id: this.generateNewID("image" /* Image */),
+                id: this.generateNewID("image" /* Image */, pxt.sprite.IMAGE_PREFIX, pxt.sprite.IMAGES_NAMESPACE),
                 type: "image" /* Image */,
                 jresData: pxt.sprite.base64EncodeBitmap(data),
                 meta: {
@@ -18145,13 +16246,13 @@ var pxt;
         }
         createNewTilemapFromData(data, name) {
             this.onChange();
-            const id = this.generateNewIDInternal("tilemap" /* Tilemap */, name || lf("level"));
+            const id = this.generateNewID("tilemap" /* Tilemap */, name || lf("level"));
             this.state.tilemaps.add({
                 internalID: this.getNewInternalId(),
                 id,
                 type: "tilemap" /* Tilemap */,
                 meta: {
-                    displayName: name || id
+                    displayName: id
                 },
                 data: data
             });
@@ -18291,8 +16392,8 @@ var pxt;
                 }
             }
             if (files) {
-                const shortId = pxt.Util.escapeForRegex(getShortIDForAsset(asset));
-                const displayName = pxt.Util.escapeForRegex((_c = asset.meta) === null || _c === void 0 ? void 0 : _c.displayName) || "";
+                const shortId = getShortIDForAsset(asset);
+                const displayName = ((_c = asset.meta) === null || _c === void 0 ? void 0 : _c.displayName) || "";
                 let assetTsRefs;
                 switch (asset.type) {
                     case "tile" /* Tile */:
@@ -18416,25 +16517,25 @@ var pxt;
                     return this.state.animations.update(asset.id, asset);
             }
         }
-        duplicateAsset(asset, displayName) {
+        duplicateAsset(asset) {
             var _a;
             this.onChange();
             const clone = cloneAsset(asset);
-            const name = displayName || ((_a = clone.meta) === null || _a === void 0 ? void 0 : _a.displayName);
+            const displayName = (_a = clone.meta) === null || _a === void 0 ? void 0 : _a.displayName;
             let newAsset;
             switch (asset.type) {
                 case "image" /* Image */:
-                    newAsset = this.createNewProjectImage(clone.bitmap, name);
+                    newAsset = this.createNewProjectImage(clone.bitmap, displayName);
                     break;
                 case "tile" /* Tile */:
-                    newAsset = this.createNewTile(clone.bitmap, null, name);
+                    newAsset = this.createNewTile(clone.bitmap, null, displayName);
                     break;
                 case "tilemap" /* Tilemap */:
-                    const [id, tilemap] = this.createNewTilemapFromData(clone.data, name);
+                    const [id, tilemap] = this.createNewTilemapFromData(clone.data, displayName);
                     newAsset = this.getTilemap(id);
                     break;
                 case "animation" /* Animation */:
-                    newAsset = this.createNewAnimationFromData(clone.frames, clone.interval, name);
+                    newAsset = this.createNewAnimationFromData(clone.frames, clone.interval, displayName);
             }
             return newAsset;
         }
@@ -18467,9 +16568,6 @@ var pxt;
                     break;
             }
         }
-        addProjectChangeListener(listener) {
-            this.changeListeners.push(listener);
-        }
         removeChangeListener(type, listener) {
             switch (type) {
                 case "image" /* Image */:
@@ -18485,9 +16583,6 @@ var pxt;
                     this.state.animations.removeListener(listener);
                     break;
             }
-        }
-        removeProjectChangeListener(listener) {
-            this.changeListeners = this.changeListeners.filter(l => l != listener);
         }
         loadPackage(pack) {
             const allPackages = pack.sortedDeps();
@@ -18678,19 +16773,7 @@ var pxt;
             }
             return animation;
         }
-        generateNewID(type) {
-            switch (type) {
-                case "animation" /* Animation */:
-                    return this.generateNewIDInternal("animation" /* Animation */, pxt.sprite.ANIMATION_PREFIX, pxt.sprite.ANIMATION_NAMESPACE);
-                case "image" /* Image */:
-                    return this.generateNewIDInternal("image" /* Image */, pxt.sprite.IMAGE_PREFIX, pxt.sprite.IMAGES_NAMESPACE);
-                case "tile" /* Tile */:
-                    return this.generateNewIDInternal("tile" /* Tile */, pxt.sprite.TILE_PREFIX, pxt.sprite.TILE_NAMESPACE);
-                case "tilemap" /* Tilemap */:
-                    return this.generateNewIDInternal("tilemap" /* Tilemap */, lf("level"));
-            }
-        }
-        generateNewIDInternal(type, varPrefix, namespaceString) {
+        generateNewID(type, varPrefix, namespaceString) {
             varPrefix = varPrefix.replace(/\d+$/, "");
             const prefix = namespaceString ? namespaceString + "." + varPrefix : varPrefix;
             let index = 1;
@@ -18702,9 +16785,6 @@ var pxt;
         onChange() {
             this.needsRebuild = true;
             this.state.revision = this.nextID++;
-            for (const handler of this.changeListeners) {
-                handler(this.state.revision);
-            }
         }
         readImages(allJRes, isProjectFile = false) {
             const assets = [];
@@ -18867,51 +16947,41 @@ var pxt;
     function addAssetToJRes(asset, allJRes) {
         // Get the last part of the fully qualified name
         const id = asset.id.substr(asset.id.lastIndexOf(".") + 1);
-        const serialized = serializeAsset(asset);
         switch (asset.type) {
             case "image" /* Image */:
-            case "tile" /* Tile */:
-            case "animation" /* Animation */:
-                allJRes[id] = serialized;
-                break;
-            case "tilemap" /* Tilemap */:
-                // we include the full ID for tilemaps
-                allJRes[serialized.id] = serialized;
-                break;
-        }
-    }
-    function serializeAsset(asset) {
-        switch (asset.type) {
-            case "image" /* Image */:
+                allJRes[id] = asset.jresData;
                 if (asset.meta.displayName) {
-                    return {
+                    allJRes[id] = {
                         data: asset.jresData,
                         mimeType: pxt.IMAGE_MIME_TYPE,
                         displayName: asset.meta.displayName
                     };
                 }
-                else
-                    return asset.jresData;
+                break;
             case "tile" /* Tile */:
-                return {
+                allJRes[id] = {
                     data: asset.jresData,
                     mimeType: pxt.IMAGE_MIME_TYPE,
                     tilemapTile: true,
                     displayName: asset.meta.displayName
                 };
+                break;
             case "tilemap" /* Tilemap */:
-                return serializeTilemap(asset.data, asset.id, asset.meta.displayName);
+                // we include the full ID for tilemaps
+                const serialized = serializeTilemap(asset.data, asset.id, asset.meta.displayName);
+                allJRes[serialized.id] = serialized;
+                break;
             case "animation" /* Animation */:
-                return serializeAnimation(asset);
+                allJRes[id] = serializeAnimation(asset);
+                break;
         }
     }
-    pxt.serializeAsset = serializeAsset;
     function assetEquals(a, b) {
         if (a == b)
             return true;
         if (a.id !== b.id || a.type !== b.type ||
-            !pxt.U.arrayEquals(a.meta.tags, b.meta.tags) ||
-            !pxt.U.arrayEquals(a.meta.blockIDs, b.meta.blockIDs) ||
+            !arrayEquals(a.meta.tags, b.meta.tags) ||
+            !arrayEquals(a.meta.blockIDs, b.meta.blockIDs) ||
             a.meta.displayName !== b.meta.displayName)
             return false;
         switch (a.type) {
@@ -18920,7 +16990,7 @@ var pxt;
                 return pxt.sprite.bitmapEquals(a.bitmap, b.bitmap);
             case "animation" /* Animation */:
                 const bAnimation = b;
-                return a.interval === bAnimation.interval && pxt.U.arrayEquals(a.frames, bAnimation.frames, pxt.sprite.bitmapEquals);
+                return a.interval === bAnimation.interval && arrayEquals(a.frames, bAnimation.frames, pxt.sprite.bitmapEquals);
             case "tilemap" /* Tilemap */:
                 return a.data.equals(b.data);
         }
@@ -18995,21 +17065,6 @@ var pxt;
         return undefined;
     }
     pxt.lookupProjectAssetByTSReference = lookupProjectAssetByTSReference;
-    function getDefaultAssetDisplayName(type) {
-        switch (type) {
-            case "image" /* Image */:
-                return lf("myImage");
-            case "tile" /* Tile */:
-                return lf("myTile");
-            case "tilemap" /* Tilemap */:
-                return lf("level");
-            case "animation" /* Animation */:
-                return lf("myAnim");
-            default:
-                return lf("asset");
-        }
-    }
-    pxt.getDefaultAssetDisplayName = getDefaultAssetDisplayName;
     function getShortIDForAsset(asset) {
         return getShortIDCore(asset.type, asset.id);
     }
@@ -19041,6 +17096,17 @@ var pxt;
             }
         }
         return id;
+    }
+    function arrayEquals(a, b, compare = (c, d) => c === d) {
+        if (a == b)
+            return true;
+        if (!a && b || !b && a || a.length !== b.length)
+            return false;
+        for (let i = 0; i < a.length; i++) {
+            if (!compare(a[i], b[i]))
+                return false;
+        }
+        return true;
     }
     function serializeTilemap(tilemap, id, name) {
         const tm = tilemap.tilemap.data();
@@ -19323,7 +17389,7 @@ var pxt;
                 return undefined; // error parsing steps
             // collect code and infer editor
             const { code, templateCode, editor, language, jres, assetJson, customTs, tutorialValidationRulesStr } = computeBodyMetadata(body);
-            // parses tutorial rules string into a map of rules and enablement flag
+            // parses tutorial rules string into a map of rules and enablement flag 
             let tutorialValidationRules;
             if (metadata.tutorialCodeValidation) {
                 tutorialValidationRules = pxt.Util.jsonTryParse(tutorialValidationRulesStr);
@@ -19494,7 +17560,7 @@ ${code}
         }
         function parseTutorialTitle(tutorialmd) {
             let title = tutorialmd.match(/^#[^#](.*)$/mi);
-            return title && title.length > 1 ? title[1].trim() : null;
+            return title && title.length > 1 ? title[1] : null;
         }
         function parseTutorialMarkdown(tutorialmd, metadata) {
             if (metadata && metadata.activities) {
@@ -19536,12 +17602,7 @@ ${code}
             markdown.replace(stepRegex, function (match, flags, step) {
                 step = step.trim();
                 let { header, hint, requiredBlocks } = parseTutorialHint(step, metadata && metadata.explicitHints, metadata.tutorialCodeValidation);
-                // if title is not hidden ("{TITLE HERE}"), strip flags
-                const title = !flags.match(/^\{.*\}$/)
-                    ? flags.replace(/@(fullscreen|unplugged|showdialog|showhint|tutorialCompleted|resetDiff)/gi, "").trim()
-                    : undefined;
                 let info = {
-                    title,
                     contentMd: step,
                     headerContentMd: header
                 };
@@ -19581,7 +17642,7 @@ ${code}
             }
             else {
                 // everything after the first ``` section OR the first image is treated as a "hint"
-                const hintTextRegex = /(^[\s\S]*?\S)\s*((```|\[?\!\[[\s\S]+?\]\(\S+?\)\]?)[\s\S]*)/mi;
+                const hintTextRegex = /(^[\s\S]*?\S)\s*((```|\!\[[\s\S]+?\]\(\S+?\))[\s\S]*)/mi;
                 let hintText = step.match(hintTextRegex);
                 if (hintText && hintText.length > 2) {
                     header = hintText[1].trim();
@@ -19642,8 +17703,8 @@ ${code}
         function highlight(pre) {
             let text = pre.textContent;
             // collapse image python/js literales
-            text = text.replace(/img\s*\(\s*"{3}[\s\da-f.#tngrpoyw]*"{3}\s*\)/g, `img(""" """)`);
-            text = text.replace(/img\s*`[\s\da-f.#tngrpoyw]*`\s*/g, "img` `");
+            text = text.replace(/img\s*\(\s*"{3}(.|\n)*"{3}\s*\)/g, `img(""" """)`);
+            text = text.replace(/img\s*\s*`(.|\n)*`\s*/g, "img` `");
             if (!/@highlight/.test(text)) { // shortcut, nothing to do
                 pre.textContent = text;
                 return;
@@ -21449,6 +19510,7 @@ var pxt;
         youtube.watchUrl = watchUrl;
     })(youtube = pxt.youtube || (pxt.youtube = {}));
 })(pxt || (pxt = {}));
+/* eslint-disable no-cond-assign */
 // TODO: add a macro facility to make 8-bit assembly easier?
 var ts;
 (function (ts) {
@@ -21528,7 +19590,7 @@ var ts;
                                 }
                             }
                             else if (enc.isRegList) {
-                                // register lists are ARM-specific - this code not used in AVR
+                                // register lists are ARM-specific - this code not used in AVR 
                                 if (actual != "{")
                                     return emitErr("expecting {", actual);
                                 v = 0;
@@ -21568,7 +19630,7 @@ var ts;
                                         if (ln.bin.finalEmit)
                                             return emitErr("unknown label", actual);
                                         else
-                                            // just need some value when we are
+                                            // just need some value when we are 
                                             // doing some pass other than finalEmit
                                             v = 8; // needs to be divisible by 4 etc
                                     }
@@ -21648,18 +19710,6 @@ var ts;
                 }
             }
             assembler.Line = Line;
-            const MAX_OBJ_USERS = 5;
-            class AsmObject {
-                constructor(id, description) {
-                    this.id = id;
-                    this.description = description;
-                    this.sizeAdj = 0;
-                    this.users = [];
-                }
-                get size() {
-                    return (this.endLocation - this.startLocation) - this.sizeAdj;
-                }
-            }
             // File is the center of the action: parsing a file into a sequence of Lines
             // and also emitting the binary (buf)
             class File {
@@ -21684,11 +19734,6 @@ var ts;
                     this.throwOnError = false;
                     this.disablePeepHole = false;
                     this.stackAtLabel = {};
-                    this.codeSizeStats = false;
-                    this.labelToObject = {};
-                    this.idToObject = {};
-                    this.objSuspendStart = 0;
-                    this.labelsToObjectDone = false;
                     this.currLine = new Line(this, "<start>");
                     this.currLine.lineNo = 0;
                     this.ei = ei;
@@ -21708,16 +19753,7 @@ var ts;
                 pc() {
                     return this.location() + this.baseOffset;
                 }
-                useLabel(name) {
-                    if (!this.currObject || name[0] == '.' || this.objSuspendStart)
-                        return;
-                    const obj = pxtc.U.lookup(this.labelToObject, name);
-                    if (!obj || obj == this.currObject)
-                        return;
-                    if (obj.users.length < MAX_OBJ_USERS && obj.users.indexOf(this.currObject) < 0)
-                        obj.users.push(this.currObject);
-                }
-                // parsing of an "integer", well actually much more than
+                // parsing of an "integer", well actually much more than 
                 // just that
                 parseOneInt(s) {
                     if (!s)
@@ -21732,7 +19768,7 @@ var ts;
                     // recursive-descent parsing of multiplication
                     if (s.indexOf("*") >= 0) {
                         let m = null;
-                        while (null != (m = /^([^\*]*)\*(.*)$/.exec(s))) {
+                        while (m = /^([^\*]*)\*(.*)$/.exec(s)) {
                             let tmp = this.parseOneInt(m[1]);
                             if (tmp == null)
                                 return null;
@@ -21846,7 +19882,6 @@ var ts;
                         return name;
                 }
                 lookupLabel(name, direct = false) {
-                    this.useLabel(name);
                     let v = null;
                     let scoped = this.scopedName(name);
                     if (this.labels.hasOwnProperty(scoped)) {
@@ -22005,37 +20040,6 @@ var ts;
                     };
                     let num0;
                     switch (words[0]) {
-                        case ".object":
-                            if (!this.codeSizeStats) {
-                                // do nothing
-                            }
-                            else if (words[1] == "PUSH") {
-                                this.objSuspendStart = this.location();
-                            }
-                            else if (words[1] == "POP") {
-                                if (this.objSuspendStart)
-                                    this.currObject.sizeAdj += this.location() - this.objSuspendStart;
-                                this.objSuspendStart = 0;
-                            }
-                            else {
-                                if (this.currObject)
-                                    this.currObject.endLocation = this.location();
-                                this.currObject = pxtc.U.lookup(this.idToObject, words[1]);
-                                if (!this.currObject) {
-                                    const str = l.text.replace(/^[^"]*/, "");
-                                    let parsed = words[1];
-                                    if (words.length > 2) {
-                                        parsed = parseString(str.trim());
-                                        if (parsed == null)
-                                            this.directiveError(lf("expecting string in .object"));
-                                    }
-                                    this.currObject = new AsmObject(words[1], parsed);
-                                    this.idToObject[words[1]] = this.currObject;
-                                }
-                                this.currObject.sizeAdj = 0;
-                                this.currObject.startLocation = this.location();
-                            }
-                            break;
                         case ".ascii":
                         case ".asciz":
                         case ".string":
@@ -22230,8 +20234,6 @@ var ts;
                     }
                 }
                 handleOneInstruction(ln, instr) {
-                    if (this.codeSizeStats && ln.ldlitLabel)
-                        this.useLabel(ln.ldlitLabel);
                     let op = instr.emit(ln);
                     if (!op.error) {
                         this.stack += op.stack;
@@ -22340,8 +20342,6 @@ var ts;
                         if (l.words.length == 0)
                             return;
                         if (l.type == "label") {
-                            if (this.currObject && !this.labelsToObjectDone && l.words[0][0] != '.')
-                                this.labelToObject[l.words[0]] = this.currObject;
                             let lblname = this.scopedName(l.words[0]);
                             this.prevLabel = lblname;
                             if (this.finalEmit) {
@@ -22382,55 +20382,6 @@ var ts;
                             pxtc.oops();
                         }
                     });
-                    this.labelsToObjectDone = true;
-                    this.currObject = null;
-                }
-                getSourceMap() {
-                    const sourceMap = {};
-                    let locFile = "";
-                    let locLn = 0;
-                    let locPos = 0;
-                    let locEnd = 0;
-                    this.lines.forEach((ln, i) => {
-                        const m = /^; ([\w\/\.-]+)\(([\d]+),\d+\):/.exec(ln.text);
-                        if (m) {
-                            flush();
-                            locFile = m[1];
-                            locLn = parseInt(m[2]);
-                        }
-                        if (ln.type == "instruction") {
-                            if (!locPos)
-                                locPos = ln.location;
-                            locEnd = ln.location;
-                        }
-                    });
-                    flush();
-                    function flush() {
-                        if (locFile && locPos) {
-                            if (!sourceMap[locFile])
-                                sourceMap[locFile] = [];
-                            sourceMap[locFile].push(locLn, locPos, locEnd - locPos);
-                        }
-                        locPos = 0;
-                        locEnd = 0;
-                    }
-                    return sourceMap;
-                }
-                getCodeSizeStats() {
-                    if (!this.codeSizeStats)
-                        return "";
-                    const objs = pxtc.U.values(this.idToObject);
-                    objs.sort((a, b) => b.size - a.size);
-                    let r = ";\n; Code size:\n;\n";
-                    for (const obj of objs) {
-                        r += `; ${("         " + obj.size).slice(-6)} ${obj.description} [${obj.id}]\n`;
-                        if (obj.users.length >= MAX_OBJ_USERS)
-                            r += `;        by many, including ${obj.users[0].description}\n`;
-                        else
-                            for (const x of obj.users)
-                                r += `;        by ${x.description} [${x.id}]\n`;
-                    }
-                    return r;
                 }
                 getSource(clean, numStmts = 1, flashSize = 0) {
                     let lenPrev = 0;
@@ -22447,11 +20398,8 @@ var ts;
                     let lenLiterals = size("_literals_end");
                     let lenAllCode = lenPrev;
                     let totalSize = (lenTotal + this.baseOffset) & 0xffffff;
-                    if (flashSize && totalSize > flashSize) {
-                        const e = new Error(lf("program too big by {0} bytes!", totalSize - flashSize));
-                        e.ksErrorCode = 9283;
-                        throw e;
-                    }
+                    if (flashSize && totalSize > flashSize)
+                        pxtc.U.userError(lf("program too big by {0} bytes!", totalSize - flashSize));
                     flashSize = flashSize || 128 * 1024;
                     let totalInfo = lf("; total bytes: {0} ({1}% of {2}k flash with {3} free)", totalSize, (100 * totalSize / flashSize).toFixed(1), (flashSize / 1024).toFixed(1), flashSize - totalSize);
                     let res = 
@@ -22459,7 +20407,7 @@ var ts;
                     lf("; generated code sizes (bytes): {0} (incl. {1} user, {2} helpers, {3} vtables, {4} lits); src size {5}\n", lenAllCode, lenCode, lenHelpers, lenVtables, lenLiterals, lenTotal - lenAllCode) +
                         lf("; assembly: {0} lines; density: {1} bytes/stmt; ({2} stmts)\n", this.lines.length, Math.round(100 * lenCode / numStmts) / 100, numStmts) +
                         totalInfo + "\n" +
-                        this.stats + this.getCodeSizeStats() + "\n\n";
+                        this.stats + "\n\n";
                     let skipOne = false;
                     this.lines.forEach((ln, i) => {
                         if (ln.words[0] == "_stored_program") {
@@ -22722,7 +20670,7 @@ var ts;
             function parseString(s) {
                 s = s.replace(/\\\\/g, "\\B") // don't get confused by double backslash
                     .replace(/\\(['\?])/g, (f, q) => q) // these are not valid in JSON yet valid in C
-                    .replace(/\\[z0]/g, "\u0000") // \0 is valid in C
+                    .replace(/\\[z0]/g, "\u0000") // \0 is valid in C 
                     .replace(/\\x([0-9a-f][0-9a-f])/gi, (f, h) => "\\u00" + h)
                     .replace(/\\B/g, "\\\\"); // undo anti-confusion above
                 try {
@@ -22905,11 +20853,11 @@ var pxt;
             });
         }
         Cloud.downloadScriptFilesAsync = downloadScriptFilesAsync;
+        // 1h check on markdown content if not on development server
+        const MARKDOWN_EXPIRATION = pxt.BrowserUtils.isLocalHostDev() ? 0 : 1 * 60 * 60 * 1000;
+        // 1w check don't use cached version and wait for new content
+        const FORCE_MARKDOWN_UPDATE = MARKDOWN_EXPIRATION * 24 * 7;
         async function markdownAsync(docid, locale) {
-            // 1h check on markdown content if not on development server
-            const MARKDOWN_EXPIRATION = pxt.BrowserUtils.isLocalHostDev() ? 0 : 1 * 60 * 60 * 1000;
-            // 1w check don't use cached version and wait for new content
-            const FORCE_MARKDOWN_UPDATE = MARKDOWN_EXPIRATION * 24 * 7;
             locale = locale || pxt.Util.userLanguage();
             const branch = "";
             const db = await pxt.BrowserUtils.translationDbAsync();
@@ -22917,12 +20865,8 @@ var pxt;
             const downloadAndSetMarkdownAsync = async () => {
                 try {
                     const r = await downloadMarkdownAsync(docid, locale, entry === null || entry === void 0 ? void 0 : entry.etag);
-                    // TODO directly compare the entry/response etags after backend change
-                    if (!entry || (r.md && entry.md !== r.md)) {
-                        await db.setAsync(locale, docid, branch, r.etag, undefined, r.md);
-                        return r.md;
-                    }
-                    return entry.md;
+                    await db.setAsync(locale, docid, branch, r.etag, undefined, r.md || (entry === null || entry === void 0 ? void 0 : entry.md));
+                    return r.md;
                 }
                 catch (_a) {
                     return ""; // no translation
@@ -22971,8 +20915,8 @@ var pxt;
             else {
                 url = `md/${pxt.appTarget.id}/${docid.replace(/^\//, "")}?targetVersion=${encodeURIComponent(targetVersion)}`;
             }
-            if (locale != "en") {
-                url += `${packaged ? "?" : "&"}lang=${encodeURIComponent(locale)}`;
+            if (!packaged && locale != "en") {
+                url += `&lang=${encodeURIComponent(locale)}`;
             }
             if (pxt.BrowserUtils.isLocalHost() && !pxt.Util.liveLocalizationEnabled()) {
                 return localRequestAsync(url).then(resp => {
